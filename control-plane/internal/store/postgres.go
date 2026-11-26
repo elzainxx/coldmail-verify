@@ -828,6 +828,18 @@ RETURNING id`
 // order (§6.2). The inner SELECT locks the chosen rows; the outer UPDATE stamps the lease. ORDER
 // BY domain, not_before spreads across domains (a domain's items cluster, so distinct domains
 // interleave) while draining the oldest-due first within a domain.
+//
+// CANCELLATION (0020). An item of a CANCELLED job is excluded BY THE SAME STATEMENT that leases, in two independent ways, so no interleaving of a
+// cancel and a claim can hand one out after the cancel committed:
+//
+//   - its own status: a cancel moves every ready / waiting_retry item of the job to `cancelled`, and the predicate `status IN ('ready','waiting_retry')`
+//     (in the inner SELECT that locks the rows AND repeated on the UPDATE that leases them) cannot match it;
+//   - its job: `NOT EXISTS (... jobs ... cancelled_at IS NOT NULL)` in the inner SELECT, so an item that is somehow still ready or waiting_retry in a
+//     cancelled job (it must not exist by the protocol; this is the belt) is never leased either.
+//
+// A claim whose snapshot predates the cancel's commit and that races it for an item's row lock either takes the lock first (the item is leased
+// BEFORE the cancel committed: the cancel then skips it, it is "in flight", and the drainer's gate stops it before a probe if the cancel has committed
+// by then) or finds the row already `cancelled` once the cancel releases it (the inner predicate is re-checked on the locked row version).
 func (p *PG) DequeueReady(ctx context.Context, workerID string, limit int, now time.Time) ([]WorkItemRow, error) {
 	if limit <= 0 {
 		limit = 10
@@ -835,12 +847,13 @@ func (p *PG) DequeueReady(ctx context.Context, workerID string, limit int, now t
 	const q = `
 UPDATE verify.work_items SET status='in_flight', locked_by=$2, locked_at=$3
 WHERE id IN (
-  SELECT id FROM verify.work_items
-  WHERE status IN ('ready','waiting_retry') AND not_before <= $3
-  ORDER BY domain, not_before
-  FOR UPDATE SKIP LOCKED
+  SELECT w.id FROM verify.work_items w
+  WHERE w.status IN ('ready','waiting_retry') AND w.not_before <= $3
+    AND NOT EXISTS (SELECT 1 FROM verify.jobs j WHERE j.id = w.job_id AND j.cancelled_at IS NOT NULL)
+  ORDER BY w.domain, w.not_before
+  FOR UPDATE OF w SKIP LOCKED
   LIMIT $1
-)
+) AND status IN ('ready','waiting_retry')
 RETURNING id, idempotency_key, COALESCE(job_id::text,''), domain, email_hash, policy_key,
           policy_version, config_fingerprint, status, attempt, not_before, addr_ciphertext,
           created_at`
@@ -959,6 +972,14 @@ WHERE id=$1 AND locked_by=$4 AND status='in_flight'`
 	if tag.RowsAffected() == 0 {
 		return ErrLeaseLost
 	}
+	// CANCELLATION (0020): the item is now waiting_retry in OUR (uncommitted) transaction. If its job was cancelled, it must not stay that way: this
+	// statement runs AFTER taking a share lock on the job row, which the cancel holds exclusively while it decides, so either the cancel committed
+	// first (and we see it here, in a statement that starts after the lock was granted) or we commit first (and the cancel's sweep, which starts
+	// after the job row is locked, sees our waiting_retry and cancels it). Row locks are taken in the order work item -> job, the order the settle
+	// takes them in, so the two cannot deadlock.
+	if err := foldRequeuedIntoCancelled(ctx, tx, []string{itemID}); err != nil {
+		return err
+	}
 	if err := insertAttemptTx(ctx, tx, attempt); err != nil {
 		return err
 	}
@@ -968,18 +989,46 @@ WHERE id=$1 AND locked_by=$4 AND status='in_flight'`
 // ReclaimExpiredLeases resets in_flight items whose lease predates now-leaseTTL (§5.2). An item
 // past its lease goes back to 'ready' when it's due, else 'waiting_retry' (its not_before is still
 // future). The lease is cleared so DequeueReady can pick it up again.
+//
+// CANCELLATION (0020): an item whose job is cancelled never goes back to the queue: it ends as `cancelled` (foldRequeuedIntoCancelled, the same
+// protocol as RequeueWorkItem), in the same transaction as the reclaim.
 func (p *PG) ReclaimExpiredLeases(ctx context.Context, leaseTTL time.Duration, now time.Time) (int, error) {
 	cutoff := now.Add(-leaseTTL).UTC()
 	const q = `
 UPDATE verify.work_items SET
   status = CASE WHEN not_before <= $2 THEN 'ready' ELSE 'waiting_retry' END,
   locked_by=NULL, locked_at=NULL
-WHERE status='in_flight' AND locked_at < $1`
-	tag, err := p.pool.Exec(ctx, q, cutoff, now.UTC())
+WHERE status='in_flight' AND locked_at < $1
+RETURNING id::text`
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("store: reclaim leases begin: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // rollback after commit is a no-op
+	rows, err := tx.Query(ctx, q, cutoff, now.UTC())
 	if err != nil {
 		return 0, fmt.Errorf("store: reclaim leases: %w", err)
 	}
-	return int(tag.RowsAffected()), nil
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("store: reclaim leases scan: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("store: reclaim leases rows: %w", err)
+	}
+	if err := foldRequeuedIntoCancelled(ctx, tx, ids); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("store: reclaim leases commit: %w", err)
+	}
+	return len(ids), nil
 }
 
 // GetWorkItem reads one work-item by id.
@@ -1046,7 +1095,7 @@ func jobInsertArgs(job JobRow) []any {
 // nonexistent id. Never 403: a 403 confirms the id exists, which is the existence disclosure the
 // senders' posture forbids and which would make job ids worth harvesting.
 //
-// $2 = "" (no owner) matches NOTHING, because `owner_user_id = ''::uuid` would be a cast error and
+// $2 = "" (no owner) matches NOTHING, because casting the empty string to uuid would be an error and
 // nullStr sends NULL instead — and `owner_user_id = NULL` is NULL, not true, under SQL's
 // three-valued logic. So an ownerless caller reads no job, and a pre-0013 NULL-owner row is
 // unreadable over the API by anyone. Both are the fail-safe direction, and both are deliberate.
@@ -1054,13 +1103,13 @@ func (p *PG) GetJob(ctx context.Context, jobID, ownerUserID string) (JobRow, boo
 	const q = `
 SELECT id, policy_key, policy_version, status, total_count, settled_count, submitted_at,
        COALESCE(completed_at, 'epoch'::timestamptz), COALESCE(caller_ref,''),
-       COALESCE(owner_user_id::text,'')
+       COALESCE(owner_user_id::text,''), COALESCE(cancelled_at, 'epoch'::timestamptz)
 FROM verify.jobs WHERE id=$1 AND owner_user_id=$2`
 	var j JobRow
-	var completed time.Time
+	var completed, cancelled time.Time
 	err := p.pool.QueryRow(ctx, q, jobID, nullStr(ownerUserID)).Scan(
 		&j.ID, &j.PolicyKey, &j.PolicyVersion, &j.Status, &j.TotalCount, &j.SettledCount,
-		&j.SubmittedAt, &completed, &j.CallerRef, &j.OwnerUserID,
+		&j.SubmittedAt, &completed, &j.CallerRef, &j.OwnerUserID, &cancelled,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return JobRow{}, false, nil
@@ -1070,6 +1119,9 @@ FROM verify.jobs WHERE id=$1 AND owner_user_id=$2`
 	}
 	if completed.Unix() > 0 {
 		j.CompletedAt = completed
+	}
+	if cancelled.Unix() > 0 {
+		j.CancelledAt = cancelled
 	}
 	return j, true, nil
 }
@@ -1115,7 +1167,7 @@ WHERE r.job_id = $1 AND (r.malformed OR w.status IN ('settled','dead'))`,
 	}
 	var complete bool
 	if err := p.pool.QueryRow(ctx,
-		`SELECT NOT EXISTS(SELECT 1 FROM verify.work_items WHERE job_id=$1 AND status NOT IN ('settled','dead'))`,
+		`SELECT NOT EXISTS(SELECT 1 FROM verify.work_items WHERE job_id=$1 AND status NOT IN ('settled','dead','cancelled'))`,
 		jobID).Scan(&complete); err != nil {
 		return false, 0, 0, fmt.Errorf("store: job completion authoritative: %w", err)
 	}
@@ -1164,15 +1216,18 @@ func (p *PG) ListJobResults(ctx context.Context, jobID, ownerUserID, cursor stri
 SELECT r.ordinal, COALESCE(r.item_id,''), r.malformed, r.duplicate_of_ordinal, COALESCE(w.id::text,''), w.email_hash,
        COALESCE(v.id::text,''), COALESCE(v.status,''), COALESCE(v.reason,''), COALESCE(v.confidence::int,0),
        COALESCE(v.recommendation,''), v.flags, v.signals,
-       COALESCE(v.mx_provider,''), COALESCE(v.domain,''), COALESCE(v.policy_key,''),
-       COALESCE(v.policy_version,0), COALESCE(v.api_version,'')
+       COALESCE(v.mx_provider,''),
+       CASE WHEN w.status = 'cancelled' THEN w.domain ELSE COALESCE(v.domain,'') END,
+       CASE WHEN w.status = 'cancelled' THEN w.policy_key ELSE COALESCE(v.policy_key,'') END,
+       CASE WHEN w.status = 'cancelled' THEN w.policy_version ELSE COALESCE(v.policy_version,0) END,
+       COALESCE(v.api_version,''), COALESCE(w.status = 'cancelled', false)
 FROM verify.job_rows r
 JOIN verify.jobs j ON j.id = r.job_id AND j.owner_user_id = $2
 LEFT JOIN verify.work_items w ON w.id = r.work_item_id
 LEFT JOIN verify.verifications v ON v.id = COALESCE(w.verification_id, r.verification_id)
 WHERE r.job_id = $1
   AND r.ordinal > $3
-  AND (r.malformed OR (w.status IN ('settled','dead') AND w.verification_id IS NOT NULL))
+  AND (r.malformed OR w.status = 'cancelled' OR (w.status IN ('settled','dead') AND w.verification_id IS NOT NULL))
 ORDER BY r.ordinal
 LIMIT $4`
 	rows, err := p.pool.Query(ctx, q, jobID, nullStr(ownerUserID), after, limit+1) // +1 to learn whether another page exists
@@ -1188,7 +1243,7 @@ LIMIT $4`
 		if err := rows.Scan(
 			&r.Ordinal, &r.ItemID, &r.Malformed, &r.DuplicateOf, &r.WorkItemID, &r.EmailHash,
 			&v.ID, &v.Status, &v.Reason, &v.Confidence, &v.Recommendation, &flagsJSON, &signalsJSON,
-			&v.MXProvider, &v.Domain, &v.PolicyKey, &v.PolicyVersion, &v.APIVersion,
+			&v.MXProvider, &v.Domain, &v.PolicyKey, &v.PolicyVersion, &v.APIVersion, &r.Cancelled,
 		); err != nil {
 			return nil, "", fmt.Errorf("store: list job results scan: %w", err)
 		}

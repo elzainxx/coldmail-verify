@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/coldmail-verify/control-plane/internal/external"
 	"github.com/coldmail-verify/control-plane/internal/failureorigin"
 	"github.com/coldmail-verify/control-plane/internal/layers"
 	"github.com/coldmail-verify/control-plane/internal/vocab"
@@ -54,12 +55,23 @@ type Definition struct {
 // leaves the residue verdict UNCHANGED — never fabricates, never worse than P5 (principle 2).
 type External struct {
 	Enabled           bool     `json:"enabled"`
-	RouteWhen         []string `json:"route_when"`         // §4.1 residue classes this policy escalates (subset of the closed 4)
-	Vendor            string   `json:"vendor"`             // adapter handle (§8) — the per-vendor budget/breaker key
-	ConfidenceCap     int      `json:"confidence_cap"`     // §3.4 anti-laundering ceiling (recommend 60) — external is never SMTP-grade
-	OnVendorUnknown   string   `json:"on_vendor_unknown"`  // keep_residue (§3.2) — the only safe value
+	RouteWhen         []string `json:"route_when"`          // §4.1 residue classes this policy escalates (subset of the closed 4)
+	Vendor            string   `json:"vendor"`              // adapter handle (§8) — the per-vendor budget/breaker key
+	ConfidenceCap     int      `json:"confidence_cap"`      // §3.4 anti-laundering ceiling (recommend 60) — external is never SMTP-grade
+	OnVendorUnknown   string   `json:"on_vendor_unknown"`   // keep_residue (§3.2) — the only safe value
 	OnBudgetExhausted string   `json:"on_budget_exhausted"` // keep_residue (§3.2)
-	OnVendorError     string   `json:"on_vendor_error"`    // keep_residue (§3.2)
+	OnVendorError     string   `json:"on_vendor_error"`     // keep_residue (§3.2)
+}
+
+// ExternalGateFacts is what the external-fallback gate (external.Gate, owner ruling C3) needs to know of THIS policy: whether its `external` block names a
+// vendor (what buildExternal requires to wire the stage) and whether it opts in (the block is enabled and routes at least one of the four residue
+// classes: what runExternal requires before it escalates anything). It is nil-safe: no policy, or a policy without the block (the privacy opt-out),
+// answers false, false. Both answers come from the external package's own predicates, so the gate and the stage read the policy the same way.
+func (d *Definition) ExternalGateFacts() (namesVendor, optsIn bool) {
+	if d == nil || d.External == nil {
+		return false, false
+	}
+	return external.PolicyNamesVendor(d.External.Vendor), external.PolicyOptsIn(d.External.Enabled, d.External.RouteWhen)
 }
 
 // RateLimits carries the token-bucket + jitter DIALs per provider bucket (§4.2). All values are

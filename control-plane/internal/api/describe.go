@@ -19,10 +19,12 @@ package api
 //
 // NOT PUBLISHED, on purpose: the node lifecycle (provisioning/active/quarantined/recovering) and anything about nodes, vendors, cost or policy
 // internals. They never appear in a response, and PROJECT_RULES §3 (two vocabularies) forbids leaking mechanics; describe lists what a caller can
-// SEE. There is no `pricing` either: what the platform charges depends on the answer, so module 1 has nothing to quote.
+// SEE. There is no `pricing` either: what the platform charges depends on the answer, so module 1 has nothing to quote. The one statement about a vendor is the
+// boolean vendor_fallback.reachable (owner ruling C3): whether, never how: no key, no variable name, no switch, no reason.
 //
-// AUTH. Like every other /v1 route that is not the synchronous verify: a PER-CALLER key (the legacy static token is refused, 401). Describe holds no
-// secret and reads no database, so it works whenever the process can authenticate a caller.
+// AUTH. Like every other /v1 route that is not the synchronous verify: a PER-CALLER key (the legacy static token is refused, 401). Describe serves no
+// secret and reads no database, so it works whenever the process can authenticate a caller. (The one thing it reads from outside the configuration is the
+// PRESENCE of the vendor key variable, for vendor_fallback.reachable: the value is never kept or served.)
 
 import (
 	"net/http"
@@ -64,8 +66,11 @@ var routeMetas = map[string]routeMeta{
 		Description:       "A job's status: complete, counts and totals (submitted, settled, pending, duplicates, malformed, by_status), all from one consistent read.",
 		ResponseSchemaRef: "#/schemas/job_status_response"},
 	"GET /v1/jobs/{id}/results": {ID: "verify.bulk.results", Auth: authPerCallerKey,
-		Description:       "One result per input row that has an outcome, in ordinal order, cursor-paged. Stable once the job is complete.",
+		Description:       "One result per input row that has an outcome, in ordinal order, cursor-paged. A row cancelled before its check began is served with status cancelled and no verdict. Stable once the job is complete.",
 		ResponseSchemaRef: "#/schemas/job_results_response"},
+	"POST /v1/jobs/{id}/cancel": {ID: "verify.bulk.cancel", Auth: authPerCallerKey,
+		Description:       "Cancel a job: every row not yet claimed becomes cancelled (free, no verdict); rows already leased or in flight finish and settle. Idempotent: a repeat, and a cancel of a job that already finished, are 200 no-ops that say so (cancel_outcome). The answer is the job status.",
+		ResponseSchemaRef: "#/schemas/job_cancel_response"},
 	"GET /v1/describe": {ID: "describe", Auth: authPerCallerKey,
 		Description: "This document."},
 	"GET /healthz": {ID: "healthz", Auth: authNone,
@@ -112,7 +117,26 @@ var describedVocabularies = func() []vocabEntry {
 			[]string{"bulk.accepted.status"}},
 		{"detail_issue", []string{issueRequired, issueMalformed, issueOutOfRange, issueNotFound, issueConflict, issueDuplicate},
 			[]string{"error.details[].issue"}},
+		// 0020 (ADR-0023): the words of a result element that carries NO verdict because its job was cancelled before the check began. They are NOT in the
+		// verdict vocabularies above (status / reason are what the LOG and the cache store, and a verdict is never cancelled): a consumer that does not know
+		// them reads the status as `unknown` and the reason as opaque (Door 1).
+		{"non_verdict_status", vocab.NonVerdictStatuses(),
+			[]string{"job.results[].status (only on a row cancelled before its check began)"}},
+		{"non_verdict_reason", vocab.NonVerdictReasons(),
+			[]string{"job.results[].reason (only on a row cancelled before its check began)"}},
+		{"cancel_outcome", cancelOutcomeValues(),
+			[]string{"job.cancel.cancel_outcome"}},
 	}
+}
+
+// cancelOutcomeValues renders vocab.CancelOutcomes() as strings, in declaration order.
+func cancelOutcomeValues() []string {
+	outs := vocab.CancelOutcomes()
+	out := make([]string, len(outs))
+	for i, o := range outs {
+		out[i] = string(o)
+	}
+	return out
 }
 
 // apiVersionOf is the version segment shared by every versioned (/vN/...) route of the table, or "" when the table has none or its versioned
@@ -185,7 +209,7 @@ func describedRoutes(rs []Route) []map[string]any {
 }
 
 // describeBody builds the whole document from the served route table.
-func describeBody(rs []Route, version string) map[string]any {
+func describeBody(rs []Route, version string, vendorReachable bool) map[string]any {
 	vocabs := map[string]any{}
 	for _, v := range describedVocabularies() {
 		vocabs[v.Name] = map[string]any{"source": "module_constant", "values": v.Values, "fields": v.Fields}
@@ -199,14 +223,21 @@ func describeBody(rs []Route, version string) map[string]any {
 			"bulk_verify":            true,
 			"idempotent_bulk_create": true,
 			"job_totals":             true,
+			"job_cancel":             true, // 0020 (ADR-0023): POST /v1/jobs/{id}/cancel
 			"quote":                  false,
 			"run":                    false,
 			"report":                 false,
 		},
-		"routes":       describedRoutes(rs),
-		"schemas":      describedSchemas(),
-		"vocabularies": vocabs,
-		"error_codes":  describedErrorCodes(),
+		// 0020 (owner ruling C3, ADR-0023): can an answer from the external vendor (ZeroBounce) happen NOW? True only when EVERY switch the external-fallback
+		// stage requires is on at this moment (external.Gate.Reachable: the fallback rung, the DPA confirmation, the vendor key present in the variable the
+		// key dial names, a daily spend cap above zero, the policy opting in, the adapter accepting its configuration; the global-fallback-kill forces it
+		// false). It is the SAME predicate the stage is wired from, computed per request, and it carries no key, no variable name and no reason (PROJECT_RULES
+		// §3: the caller learns whether, never how). It says nothing about spend already used today or an open breaker (state, not switches).
+		"vendor_fallback": map[string]any{"reachable": vendorReachable},
+		"routes":          describedRoutes(rs),
+		"schemas":         describedSchemas(),
+		"vocabularies":    vocabs,
+		"error_codes":     describedErrorCodes(),
 		// The idempotency contract of POST /v1/verify/bulk, so a client does not read it out of prose.
 		"idempotency": map[string]any{
 			"route":                     "POST /v1/verify/bulk",
@@ -233,7 +264,15 @@ func (s *Server) handleDescribe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, codeInternalError, "describe: the served /vN routes do not name one version")
 		return
 	}
-	writeJSON(w, http.StatusOK, describeBody(rs, version))
+	writeJSON(w, http.StatusOK, describeBody(rs, version, s.vendorReachable()))
+}
+
+// vendorReachable is the value of `vendor_fallback.reachable`: the external gate over the configuration this server holds, the environment as it is NOW
+// and the default policy it serves. Evaluated per request, never cached, so a change of any switch shows in the very next describe. With no policy wired
+// it is false (nothing could escalate).
+func (s *Server) vendorReachable() bool {
+	namesVendor, optsIn := s.defPolicy.ExternalGateFacts()
+	return s.cfg.VendorGate(s.getenv, namesVendor, optsIn).Reachable()
 }
 
 // ── schemas ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -269,8 +308,14 @@ func describedSchemas() map[string]any {
 		"email": str, "domain": str, "flags": anyObj, "signals": anyObj, "meta": anyObj, "raw": map[string]any{"type": "null"},
 	}, "api_version", "status", "reason", "confidence", "recommendation", "email", "domain", "flags", "signals", "meta", "raw")
 
+	// 0020: on a row cancelled before its check began the element carries no verdict: its status and reason are the non-verdict words, which sit in
+	// vocabularies of their own (`or_vocabulary`), not in `status` / `reason` (what the LOG stores). Every other key is the verdict object's, unchanged.
+	elementStatus := schVocab("status")
+	elementStatus["or_vocabulary"] = "non_verdict_status"
+	elementReason := schVocab("reason")
+	elementReason["or_vocabulary"] = "non_verdict_reason"
 	element := schObj(map[string]any{
-		"api_version": str, "status": schVocab("status"), "reason": schVocab("reason"),
+		"api_version": str, "status": elementStatus, "reason": elementReason,
 		"confidence": intT, "recommendation": schVocab("recommendation"),
 		"email": str, "domain": str, "flags": anyObj, "signals": anyObj, "meta": anyObj, "raw": map[string]any{"type": "null"},
 		"ordinal": intT, "item_id": str, "duplicate_of": intT,
@@ -290,15 +335,9 @@ func describedSchemas() map[string]any {
 			"malformed_rows":           schArr(schObj(map[string]any{"ordinal": intT, "item_id": str}, "ordinal")),
 			"malformed_rows_truncated": boolT, "processing_paused": boolT,
 		}, "job_id", "status", "counts", "malformed_rows", "malformed_rows_truncated", "processing_paused"),
-		"job_status_response": schObj(map[string]any{
-			"job_id": str, "status": schVocab("job_status"), "complete": boolT, "caller_ref": str,
-			"counts": schObj(map[string]any{"total": intT, "settled": intT, "pending": intT}, "total", "settled", "pending"),
-			"totals": schObj(map[string]any{
-				"submitted": intT, "settled": intT, "pending": intT, "duplicates": intT, "malformed": intT,
-				"by_status": schObj(map[string]any{"valid": intT, "invalid": intT, "risky": intT, "unknown": intT}, "valid", "invalid", "risky", "unknown"),
-			}, "submitted", "settled", "pending", "duplicates", "malformed", "by_status"),
-			"processing_paused": boolT,
-		}, "job_id", "status", "complete", "caller_ref", "counts", "totals", "processing_paused"),
+		"job_status_response": jobStatusSchema(false),
+		// 0020: the cancel route answers with the job's status (the same body, from one consistent read taken after the cancel) plus cancel_outcome.
+		"job_cancel_response": jobStatusSchema(true),
 		"job_results_response": schObj(map[string]any{
 			"job_id": str, "results": schArr(element), "next_cursor": str,
 		}, "job_id", "results", "next_cursor"),
@@ -310,4 +349,29 @@ func describedSchemas() map[string]any {
 			"status": str, "checks": anyObj, "at": str, "ready": boolT, "config": str, "pepper": str, "supabaseKey": str, "reasons": schArr(str),
 		}, "status", "checks", "at", "ready", "config", "pepper", "supabaseKey"),
 	}
+}
+
+// jobStatusSchema is the shape of GET /v1/jobs/{id} and, with withCancelOutcome, of the answer to POST /v1/jobs/{id}/cancel (the same body plus
+// cancel_outcome). One definition, so the two cannot be described differently. The 0020 additions (counts.cancelled, totals.cancelled, cancel_requested,
+// and the cancel route's cancel_outcome) are ADDITIVE keys: every key that existed before is present with the meaning it had.
+func jobStatusSchema(withCancelOutcome bool) map[string]any {
+	str := map[string]any{"type": "string"}
+	boolT := map[string]any{"type": "boolean"}
+	intT := map[string]any{"type": "integer"}
+	props := map[string]any{
+		"job_id": str, "status": schVocab("job_status"), "complete": boolT, "caller_ref": str,
+		"counts": schObj(map[string]any{"total": intT, "settled": intT, "pending": intT, "cancelled": intT}, "total", "settled", "pending", "cancelled"),
+		"totals": schObj(map[string]any{
+			"submitted": intT, "settled": intT, "pending": intT, "duplicates": intT, "malformed": intT, "cancelled": intT,
+			"by_status": schObj(map[string]any{"valid": intT, "invalid": intT, "risky": intT, "unknown": intT}, "valid", "invalid", "risky", "unknown"),
+		}, "submitted", "settled", "pending", "duplicates", "malformed", "cancelled", "by_status"),
+		"processing_paused": boolT,
+		"cancel_requested":  boolT,
+	}
+	required := []string{"job_id", "status", "complete", "caller_ref", "counts", "totals", "processing_paused", "cancel_requested"}
+	if withCancelOutcome {
+		props["cancel_outcome"] = schVocab("cancel_outcome")
+		required = append(required, "cancel_outcome")
+	}
+	return schObj(props, required...)
 }

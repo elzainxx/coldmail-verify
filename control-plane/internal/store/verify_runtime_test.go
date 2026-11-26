@@ -11,6 +11,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"testing"
 	"time"
@@ -426,6 +427,174 @@ func TestRuntimeAsVerifyApp(t *testing.T) {
 		complete, total, settled, err := pg.JobCompletion(ctx, jobID, owner)
 		if err != nil || complete || total != 3 || settled != 2 {
 			t.Fatalf("JobCompletion = complete=%v total=%d settled=%d err=%v, want not complete 3 rows of which 2 have an outcome (item one's row and the malformed row)", complete, total, settled, err)
+		}
+	})
+
+	// 0020 (ADR-0023): cancelling a job, as the runtime login. The new statements (SELECT ... FOR UPDATE / FOR SHARE on verify.jobs, UPDATE of
+	// jobs.cancelled_at and of work_items.status) need privileges verify_app already holds (0009: SELECT, INSERT, UPDATE on both tables); this proves
+	// it with the real login rather than by reading the grants, and reads every effect back through the superuser connection.
+	t.Run("cancel_job_lifecycle", func(t *testing.T) {
+		const owner = "0b0f4f2a-6d3c-4c53-9f3b-1b6a2c9d7e22"
+		mkJob := func(tag string, n int) (string, []WorkItemRow) {
+			jobID := mustV7(t, now)
+			var items []WorkItemRow
+			var rows []JobRowEntry
+			for i := 0; i < n; i++ {
+				id := mustV7(t, now)
+				items = append(items, WorkItemRow{ID: id, IdempotencyKey: []byte(fmt.Sprintf("rt-cancel-%s-%d", tag, i)), JobID: jobID, Domain: "cancel.test",
+					EmailHash: []byte(fmt.Sprintf("hc-%s-%d", tag, i)), PolicyKey: "cold-email", PolicyVersion: 1, ConfigFingerprint: "cfg_sha256:rt",
+					Status: "ready", NotBefore: now.Add(-time.Minute), AddrCiphertext: []byte(fmt.Sprintf("ct-%s-%d", tag, i))})
+				rows = append(rows, JobRowEntry{Ordinal: i, WorkItemID: id})
+			}
+			if err := pg.RecordJob(ctx, JobRow{ID: jobID, PolicyKey: "cold-email", PolicyVersion: 1, Status: "running", TotalCount: n, OwnerUserID: owner}, rows, nil); err != nil {
+				t.Fatalf("RecordJob: %v", err)
+			}
+			for _, it := range items {
+				if _, _, err := pg.EnqueueWorkItem(ctx, it); err != nil {
+					t.Fatalf("EnqueueWorkItem: %v", err)
+				}
+			}
+			return jobID, items
+		}
+		status := func(id string) string {
+			return suOne[string](t, su, `SELECT status FROM verify.work_items WHERE id=$1`, id)
+		}
+		noneOfJob := func(label, jobID string, got []WorkItemRow) {
+			for _, w := range got {
+				if w.JobID == jobID {
+					t.Errorf("%s: the claim leased item %s of a cancelled job", label, w.ID)
+				}
+			}
+		}
+
+		// A job of three: one is leased (in flight), two wait. The cancel moves the two and leaves the lease.
+		jobID, items := mkJob("a", 3)
+		leased, err := pg.DequeueReady(ctx, "worker-cx", 100, now)
+		if err != nil {
+			t.Fatalf("DequeueReady: %v", err)
+		}
+		mine := map[string]bool{items[0].ID: true, items[1].ID: true, items[2].ID: true}
+		var inFlight WorkItemRow
+		for _, w := range leased {
+			if mine[w.ID] && inFlight.ID == "" {
+				inFlight = w
+			} else if mine[w.ID] {
+				// Lease only ONE of the job's items: hand the others straight back through a requeue before the cancel, so exactly one is in flight.
+				if err := pg.RequeueWorkItem(ctx, w.ID, "worker-cx", now.Add(-time.Second), "capacity", false, WorkItemAttemptRow{}); err != nil {
+					t.Fatalf("requeue before the cancel: %v", err)
+				}
+			}
+		}
+		if inFlight.ID == "" {
+			t.Fatal("fixture: no item of the job was leased")
+		}
+		if out, known, err := pg.CancelJob(ctx, jobID, "11111111-1111-4111-8111-111111111111"); err != nil || known || out != "" {
+			t.Fatalf("CancelJob for another owner = (%q, %v, %v), want (\"\", false, nil)", out, known, err)
+		}
+		if st := suOne[bool](t, su, `SELECT cancelled_at IS NULL FROM verify.jobs WHERE id=$1`, jobID); !st {
+			t.Fatal("another owner's cancel must not mark the job")
+		}
+		out, known, err := pg.CancelJob(ctx, jobID, owner)
+		if err != nil || !known || string(out) != "cancelled" {
+			t.Fatalf("CancelJob as verify_app = (%q, %v, %v), want cancelled", out, known, err)
+		}
+		if got := suOne[bool](t, su, `SELECT cancelled_at IS NOT NULL FROM verify.jobs WHERE id=$1`, jobID); !got {
+			t.Fatal("jobs.cancelled_at must be set")
+		}
+		nCancelled := 0
+		for _, it := range items {
+			switch st := status(it.ID); {
+			case it.ID == inFlight.ID:
+				if st != "in_flight" {
+					t.Errorf("the leased item must stay in_flight, got %s", st)
+				}
+			case st == "cancelled":
+				nCancelled++
+				if !suOne[bool](t, su, `SELECT addr_ciphertext IS NULL AND locked_by IS NULL AND settled_at IS NOT NULL AND last_reason = 'cancelled_by_caller' FROM verify.work_items WHERE id=$1`, it.ID) {
+					t.Errorf("a cancelled item must be purged, unleased, stamped and say why: %s", it.ID)
+				}
+			default:
+				t.Errorf("an unclaimed item must be cancelled, got %s", st)
+			}
+		}
+		if nCancelled != 2 {
+			t.Fatalf("%d item(s) cancelled, want the 2 unclaimed", nCancelled)
+		}
+		if out, _, err := pg.CancelJob(ctx, jobID, owner); err != nil || string(out) != "already_cancelled" {
+			t.Fatalf("a repeat = (%q, %v), want already_cancelled", out, err)
+		}
+		// The claim: nothing of the cancelled job is leased, now or later.
+		got, err := pg.DequeueReady(ctx, "worker-cx-2", 100, now.Add(time.Hour))
+		if err != nil {
+			t.Fatalf("DequeueReady: %v", err)
+		}
+		noneOfJob("after the cancel", jobID, got)
+		// A requeue of the in-flight item (a retry = a new probe) ends it cancelled, and its attempt row is still appended.
+		att := WorkItemAttemptRow{ID: mustV7(t, now), WorkItemID: inFlight.ID, Attempt: 1, AttemptedAt: now, Reason: "greylisted", Signals: map[string]any{}}
+		if err := pg.RequeueWorkItem(ctx, inFlight.ID, "worker-cx", now.Add(time.Second), "greylisted", true, att); err != nil {
+			t.Fatalf("RequeueWorkItem of an item of a cancelled job: %v", err)
+		}
+		if st := status(inFlight.ID); st != "cancelled" {
+			t.Errorf("a requeued item of a cancelled job must end cancelled, got %s", st)
+		}
+		if n := suOne[int](t, su, `SELECT count(*) FROM verify.work_item_attempts WHERE work_item_id=$1`, inFlight.ID); n != 1 {
+			t.Errorf("the attempt row of the requeue = %d, want 1", n)
+		}
+		// Reads: the job carries CancelledAt, the snapshot counts three cancelled rows and is complete, the listing serves them with no verdict.
+		j, known, err := pg.GetJob(ctx, jobID, owner)
+		if err != nil || !known || j.CancelledAt.IsZero() {
+			t.Fatalf("GetJob = %+v known=%v err=%v, want CancelledAt set", j, known, err)
+		}
+		snap, known, err := pg.JobStatusSnapshot(ctx, jobID, owner)
+		if err != nil || !known || !snap.Complete || snap.Totals.Cancelled != 3 || snap.Totals.Settled != 0 || snap.Totals.Pending != 0 || snap.Totals.Submitted != 3 || snap.Job.CancelledAt.IsZero() {
+			t.Fatalf("JobStatusSnapshot = %+v known=%v err=%v, want complete, 3 cancelled, nothing pending", snap, known, err)
+		}
+		res, _, err := pg.ListJobResults(ctx, jobID, owner, "", 10)
+		if err != nil || len(res) != 3 {
+			t.Fatalf("ListJobResults = %d rows err=%v, want 3", len(res), err)
+		}
+		for _, r := range res {
+			if !r.Cancelled || r.Verdict.ID != "" || r.Verdict.Domain != "cancel.test" || r.Verdict.PolicyKey != "cold-email" || r.Verdict.PolicyVersion != 1 {
+				t.Errorf("a cancelled result = %+v, want Cancelled with no verdict row and the work item's domain/policy", r)
+			}
+		}
+
+		// The drainer's gate and the lease reclaim, as verify_app, on a second job.
+		job2, items2 := mkJob("b", 2)
+		l2, err := pg.DequeueReady(ctx, "worker-cx", 100, now)
+		if err != nil {
+			t.Fatalf("DequeueReady: %v", err)
+		}
+		held := map[string]bool{}
+		for _, w := range l2 {
+			held[w.ID] = true
+		}
+		if !held[items2[0].ID] || !held[items2[1].ID] {
+			t.Fatalf("fixture: both items of job b must be leased, got %v", held)
+		}
+		if rel, err := pg.ReleaseCancelledWorkItem(ctx, items2[0].ID, "worker-cx"); err != nil || rel {
+			t.Fatalf("an item of an UNcancelled job was released (%v, %v)", rel, err)
+		}
+		if out, _, err := pg.CancelJob(ctx, job2, owner); err != nil || string(out) != "cancelled" {
+			t.Fatalf("CancelJob(job b) = (%q, %v)", out, err)
+		}
+		if rel, err := pg.ReleaseCancelledWorkItem(ctx, items2[0].ID, "worker-cx"); err != nil || !rel || status(items2[0].ID) != "cancelled" {
+			t.Fatalf("the gate must cancel a leased item of a cancelled job (released=%v err=%v status=%s)", rel, err, status(items2[0].ID))
+		}
+		if n, err := pg.ReclaimExpiredLeases(ctx, time.Minute, now.Add(10*time.Minute)); err != nil || n < 1 {
+			t.Fatalf("ReclaimExpiredLeases = %d err=%v, want the second job's remaining lease at least", n, err)
+		}
+		if st := status(items2[1].ID); st != "cancelled" {
+			t.Errorf("a lease reclaim of an item of a cancelled job must end cancelled, got %s", st)
+		}
+		// The privileges the cancel does NOT get: nothing in the LOG was touched, and the runtime still cannot delete a job or a work item.
+		for _, c := range []struct{ name, sql string }{
+			{"DELETE a job", `DELETE FROM verify.jobs WHERE false`},
+			{"DELETE a work item", `DELETE FROM verify.work_items WHERE false`},
+		} {
+			if _, err := pg.Pool().Exec(ctx, c.sql); pgCode(err) != "42501" {
+				t.Errorf("%s: want SQLSTATE 42501, got %q (err=%v)", c.name, pgCode(err), err)
+			}
 		}
 	})
 

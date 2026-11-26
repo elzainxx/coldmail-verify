@@ -295,9 +295,17 @@ func buildExternal(cfg config.Config, _ *secrets.Secrets) *orchestrator.External
 
 // buildExternalWith is buildExternal over an injectable environment lookup (the tests drive it with a map).
 func buildExternalWith(cfg config.Config, getenv func(string) string) *orchestrator.ExternalDeps {
-	if !cfg.ExternalFallbackEnabled() {
+	// THE GATE (external/gate.go, owner ruling C3): every switch the stage requires, derived ONCE from the configuration and the environment. This is the
+	// same derivation GET /v1/describe publishes (vendor_fallback.reachable), so the stage is wired exactly when the gate says it is Wirable.
+	def, derr := policy.ColdEmailDefinition()
+	if derr != nil {
+		def = nil // an unloadable policy has no external block: PolicyBlock is false and the stage stays off
+	}
+	namesVendor, optsIn := def.ExternalGateFacts()
+	gate := cfg.VendorGate(getenv, namesVendor, optsIn)
+	if !gate.FallbackRungOn || !gate.DPAConfirmed {
 		// The common, safe path: fallback off (default), or DPA not confirmed. No egress, ever.
-		if cfg.KillSwitch.Fallback == config.FallbackOff {
+		if !gate.FallbackRungOn {
 			log.Printf("external: fallback OFF (kill-switch Rung 2 / global-fallback-kill) — no vendor egress")
 		} else {
 			log.Printf("external: fallback layer disabled (DPA not confirmed: set TM_EXTERNAL_DPA_CONFIRMED=true only AFTER the §7.4 checklist passes — pre-DPA egress is unlawful sub-processing)")
@@ -305,18 +313,17 @@ func buildExternalWith(cfg config.Config, getenv func(string) string) *orchestra
 		return nil
 	}
 	// Enabled + DPA confirmed: the policy must carry an external block, and the vendor key must be present.
-	def, err := policy.ColdEmailDefinition()
-	if err != nil || def.External == nil || def.External.Vendor == "" {
+	if !gate.PolicyBlock {
 		log.Printf("external: no external policy block/vendor configured — fallback stays off")
 		return nil
 	}
 	keyEnv := cfg.ExternalZeroBounceKeyEnvName()
-	key := strings.TrimSpace(getenv(keyEnv))
-	if key == "" {
+	if !gate.VendorKey {
 		// The variable NAME is logged, never a value.
 		log.Printf("external: fallback enabled + DPA confirmed but the vendor key variable %s is empty or unset — fallback stays off (honest not-ready, never a fake vendor)", keyEnv)
 		return nil
 	}
+	key := strings.TrimSpace(getenv(keyEnv))
 	vendor, err := external.NewZeroBounce(external.ZeroBounceConfig{
 		APIKey:            key,
 		BaseURL:           cfg.ExternalZeroBounceBase(),
@@ -342,6 +349,10 @@ func buildExternalWith(cfg config.Config, getenv func(string) string) *orchestra
 	}
 	log.Printf("external: ZeroBounce wired (endpoint=%s timeout=%s daily_spend_cap=%d credits breaker_cooldown=%s)",
 		vendor.Endpoint(), vendor.Timeout(), cfg.Dials.ExternalDailySpendCap, cfg.ExternalBreakerCooldown())
+	if !gate.Reachable() {
+		// The stage exists but a vendor answer cannot happen yet (GET /v1/describe says vendor_fallback.reachable=false). Switch NAMES only: never a value.
+		log.Printf("external: wired but NOT reachable — closed switch(es): %s", strings.Join(gate.Closed(), ", "))
+	}
 	return deps
 }
 
@@ -379,7 +390,7 @@ func buildFlywheel(cfg config.Config) *orchestrator.FlywheelDeps {
 // is where the TM_EXTERNAL_*_CAP / RATE_CEILING dials are consumed (not settable-but-ignored).
 func configToBudget(cfg config.Config) external.Budget {
 	return external.Budget{
-		DailyCap:    cfg.Dials.ExternalDailyCap.Value,   // 0 when UNSET (Dial.Value is 0 unless Set)
+		DailyCap:    cfg.Dials.ExternalDailyCap.Value, // 0 when UNSET (Dial.Value is 0 unless Set)
 		MonthlyCap:  cfg.Dials.ExternalMonthlyCap.Value,
 		PerJobCap:   cfg.Dials.ExternalPerJobCap.Value,
 		RateCeiling: cfg.Dials.ExternalRateCeiling.Value, // §5.2 calls/min burst brake — now consumed

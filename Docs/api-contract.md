@@ -41,9 +41,10 @@ Every route this module serves. `{id}` is a ServeMux wildcard.
 |---|---|---|---|
 | `POST` | `/v1/verify` | per-caller key **or** legacy static token | Verify one address synchronously; returns the Door-1 v1 response (P1 §3.1.3) |
 | `POST` | `/v1/verify/bulk` | per-caller key **required** (PN-13) | Submit a bulk job as `addresses` **or** `items` (each row with a caller `item_id`); returns a job handle (§7). **Idempotent on an optional `Idempotency-Key` header** (below). Row identity and dedup scope: [`bulk-item-identity.md`](bulk-item-identity.md) |
-| `GET` | `/v1/jobs/{id}` | per-caller key **required** (PN-13) | Job progress counts **over input rows** (`pending` reaches 0 when complete) and the job's **`totals`** (below), from one consistent read, scoped to the owning caller (D1 tenancy). `{id}` must be a UUID (else 400) |
-| `GET` | `/v1/jobs/{id}/results` | per-caller key **required** (PN-13) | One result per input row that has an outcome, **ordered by `ordinal`**, cursor-paginated (cursor = the last row returned); each is the `/v1/verify` object plus `ordinal` and `item_id`. **Stable once `complete` is true** (below). `{id}` must be a UUID (else 400) |
-| `GET` | `/v1/describe` | per-caller key **required** | The module's self-description in the shape family of modules 2 and 3 (below): routes, schemas, vocabularies read from the code's own constants, error codes |
+| `GET` | `/v1/jobs/{id}` | per-caller key **required** (PN-13) | Job progress counts **over input rows** (`pending` reaches 0 when complete), the job's **`totals`** (below, `cancelled` included) and `cancel_requested`, from one consistent read, scoped to the owning caller (D1 tenancy). `{id}` must be a UUID (else 400) |
+| `GET` | `/v1/jobs/{id}/results` | per-caller key **required** (PN-13) | One result per input row that has an outcome, **ordered by `ordinal`**, cursor-paginated (cursor = the last row returned); each is the `/v1/verify` object plus `ordinal` and `item_id`; a row cancelled before its check began is served with status `cancelled` and no verdict (below). **Stable once `complete` is true** (below). `{id}` must be a UUID (else 400) |
+| `POST` | `/v1/jobs/{id}/cancel` | per-caller key **required** (PN-13) | Cancel a bulk job (below, "Cancelling a job"): every row not yet claimed becomes `cancelled` (free, no verdict); rows already leased or in flight finish and settle. **Idempotent**: a repeat, and a cancel of a job that had already finished, are `200` no-ops that say so (`cancel_outcome`). Scoped to the owning caller exactly like the two reads above (another caller's job is the same `404` as an absent one). `{id}` must be a UUID (else 400). No body |
+| `GET` | `/v1/describe` | per-caller key **required** | The module's self-description in the shape family of modules 2 and 3 (below): routes, schemas, vocabularies read from the code's own constants, error codes, and whether a vendor answer can happen now (`vendor_fallback.reachable`) |
 | `GET` | `/healthz` | none | Liveness: the process is up. Additive `at` timestamp (item 10) |
 | `GET` | `/readyz` | none | Readiness with secret PRESENCE only, never values. 503 `not_ready` unless `pepper`, `db` and (once declared) `queue` are all true; a not-ready queue adds `reasons` (below) |
 
@@ -96,27 +97,36 @@ The status gains one additive object, **`totals`**, over the job's **input rows*
 
 ```json
 {"job_id": "019a…", "status": "running", "complete": false, "caller_ref": "platform-job-42",
- "counts": {"total": 8, "settled": 5, "pending": 3},
- "totals": {"submitted": 8, "settled": 5, "pending": 3, "duplicates": 2, "malformed": 2,
+ "counts": {"total": 8, "settled": 5, "pending": 3, "cancelled": 0},
+ "totals": {"submitted": 8, "settled": 5, "pending": 3, "duplicates": 2, "malformed": 2, "cancelled": 0,
             "by_status": {"valid": 1, "invalid": 3, "risky": 1, "unknown": 0}},
- "processing_paused": false}
+ "processing_paused": false, "cancel_requested": false}
 ```
+
+`cancelled` (in both `counts` and `totals`) and `cancel_requested` are **additive** (0020, [ADR-0023](adr/ADR-0023-cancel-a-bulk-job-and-vendor-reachability.md)):
+every key above that existed before keeps its meaning, a job that was never cancelled reports `cancelled: 0` and `cancel_requested: false`, and a
+client that ignores them reads exactly the document it always read.
 
 | Field | Exactly |
 |---|---|
 | `submitted` | the number of input rows the job recorded, malformed and duplicate rows included. It equals `counts.total` for every job submitted since migration 0018 and equals the 202's `counts.total`; for an older job `counts.total` keeps the old figure and `submitted` is the number of rows that exist (one per work item) |
-| `settled` | the rows that **have an outcome**: every malformed row (its `invalid`/`invalid_syntax` LOG row exists from the 202), plus every row whose work item is `settled` or `dead` (a duplicate row settles with the row it repeats). It is exactly the number of elements `GET /v1/jobs/{id}/results` serves at that instant, and equals `counts.settled` |
-| `pending` | `submitted − settled` (equals `counts.pending` for a job submitted since 0018) |
+| `settled` | the rows that **have a verdict**: every malformed row (its `invalid`/`invalid_syntax` LOG row exists from the 202), plus every row whose work item is `settled` or `dead` (a duplicate row settles with the row it repeats). It is the number of elements of `GET /v1/jobs/{id}/results` that carry a verdict status (`valid`, `invalid`, `risky`, `unknown`) at that instant, and equals `counts.settled`. **A cancelled row is not settled**: nothing was checked, so it is never counted as work done |
+| `cancelled` | the rows whose work item was **cancelled** before its check began (0020; below): no verdict, **free**. `0` for every job never cancelled. A duplicate row is cancelled with the row it repeats. Equals `counts.cancelled`. Counted in **rows**, like every other number here |
+| `pending` | `submitted − settled − cancelled`: the rows still to be decided (waiting, or leased and in flight). For a job never cancelled this is `submitted − settled`, exactly the figure it always was (equals `counts.pending` for a job submitted since 0018) |
 | `duplicates` | the rows that repeat an **earlier** row's normalised address in this job (the rows that carry `duplicate_of`), counted from submission, settled or not. Equals the 202's `counts.duplicate` |
 | `malformed` | the rows whose address did not normalise, counted from submission, settled by construction. Equals the 202's `counts.malformed` |
 | `by_status` | the **settled** rows counted by verdict `status`; **always the four keys** `valid`, `invalid`, `risky`, `unknown` (zero included), the vocabulary the code owns (`describe`: `vocabularies.status`). A malformed row counts as `invalid`; a duplicate row counts under its first row's verdict |
 
-**The identities, true in every response, in flight and after completion:** `submitted = settled + pending`, and
+**The identities, true in every response, in flight and after completion:** `submitted = settled + cancelled + pending`, and
 `sum(by_status) = settled`. They hold because `complete`, `counts` and `totals` all come from **one consistent read** (one SQL
 statement on Postgres, one lock acquisition in memory), never from two reads the drainer could separate; the handler also refuses to
-serve numbers that break them (`contract_violation`). After completion `pending = 0`, `settled = submitted`, the results are the whole listing and
-each of `by_status`, `duplicates`, `malformed` equals the count of the same thing across the results row by row
-(`TestJobStatus_TotalsEqualTheResultsRowByRow_InFlightAndAfterCompletion`, with a paired control per kind of wrong count, and
+serve numbers that break them (`contract_violation`). **A job is complete when every row is final, cancelled rows included**, so
+after completion `pending = 0` and **`submitted = settled + cancelled`**: for a job never cancelled that is `submitted = settled`, as it
+always was; for a cancelled job `settled` is the rows whose check ran and settled (the ones in flight when the cancel arrived are among
+them) and `cancelled` the rest. The results are then the whole listing, `settled` of its elements carry a verdict and `cancelled` carry
+status `cancelled`, and each of `by_status`, `duplicates`, `malformed` equals the count of the same thing across the results row by row
+(`TestJobStatus_TotalsEqualTheResultsRowByRow_InFlightAndAfterCompletion` and, for a cancelled job,
+`TestCancel_TotalsArithmetic_TheListing_AndNothingIsCheckedAfterwards`, with a paired control per kind of wrong count, and
 `TestJobStatusSnapshot_*` at the store). A job in flight has `pending > 0` and still satisfies them.
 
 ### When the listing of a job's results is stable
@@ -129,13 +139,97 @@ order (`ordinal`), every verdict and every byte are then immutable (a settled or
 stable**: a row that settles later at an ordinal below a cursor already issued is never revisited by that walk, and
 `next_cursor: ""` means "nothing further *as the listing stands now*", not "the job is done". Read the results after `complete` is
 `true`. (A job submitted before 0018 can be `complete` with `pending > 0`, because its old `total` can exceed its rows; its listing is
-stable all the same.)
+stable all the same.) Since 0020 the listing also serves the rows **cancelled** before their check began, so a complete listing holds
+`totals.settled` elements with a verdict status plus `totals.cancelled` elements with status `cancelled`: `totals.submitted` in all.
+
+### Cancelling a job: `POST /v1/jobs/{id}/cancel` (owner ruling C2; migration 0020; [ADR-0023](adr/ADR-0023-cancel-a-bulk-job-and-vendor-reachability.md))
+
+Until 0020 the module had no cancel: the platform refused to cancel a running verification job. The route is **additive**; no existing
+route, field, status, code or vocabulary word changed meaning.
+
+**The request.** `POST /v1/jobs/{id}/cancel`, no body (a body, if sent, is ignored), `Authorization: Bearer <per-caller key>`. It is
+authenticated and **tenant-scoped exactly like the two job reads**: the owner is taken from the credential, a job that belongs to another
+caller is indistinguishable from one that does not exist (the same `404 not_found`, byte for byte but `request_id`, never a 403), and a
+`{id}` that is not a UUID is `400 validation_failed` on field `id` before the database is touched. A cancel does **not** need the queue to
+be running and is **not** stopped by kill-switch Rung 4 (it takes no work and produces no verdict; it only withdraws queued work). On a
+deployment whose job store cannot cancel it answers `503 unavailable`, never an empty 200.
+
+**What it does, exactly.**
+
+| Row of the job | What happens |
+|---|---|
+| **not yet claimed**: its work item is `ready` or `waiting_retry` (not leased to the drainer, not being probed) | becomes **`cancelled`**: terminal and **free**. No check ever runs for it, no verdict exists, **nothing is written to the LOG or the cache** and nothing is sent to a vendor, and its plaintext address (the queue's one bounded exception, DR-4) is purged in the same transaction. A row that repeats such a row's address (`duplicate_of`) is cancelled with it |
+| **already leased or in flight**: the drainer holds its work item | **finishes and settles normally**, exactly as before: its result is reported once, as a verdict. The cancel does not touch it |
+| **leased but not yet started**: the drainer leased a batch and has not reached this item | **not probed**: the drainer asks the store, immediately before each probe, whether the item's job was cancelled, and if so ends the item as `cancelled`. So no probe *starts* after the cancel committed; a probe whose gate was passed *before* the commit is "in flight" and finishes |
+| **settled, dead or malformed already** | unchanged (final already) |
+| a **retry**: an in-flight item whose check comes back greylisted or timed out and would be requeued, or whose lease expires and is reclaimed | a retry is a new probe, so for a cancelled job the item ends `cancelled` instead of returning to the queue. It is never resurrected by a lease expiry or a requeue |
+
+Nothing claims a cancelled item afterwards: the claim excludes it in **the same statement that leases** (its own status, and the job's
+`cancelled_at`), and a holder of a stale lease on a cancelled item cannot settle or requeue it (`ErrLeaseLost`, its result is discarded).
+After a stop or crash the leased batch that died with the process is ended `cancelled` by the reclaim sweep once its lease is one TTL old
+(`operator-runbook.md` §5.2), so such a job completes one lease TTL after the cancel, not at once.
+
+**The answer.** `200` with the job's status (the same body as `GET /v1/jobs/{id}`, read in one consistent snapshot taken after the cancel)
+plus **`cancel_outcome`**:
+
+| `cancel_outcome` | Means | State change |
+|---|---|---|
+| `cancelled` | this call cancelled the job: `cancel_requested` is now `true` and every unclaimed row is `cancelled` | yes |
+| `already_cancelled` | the job was already cancelled by an earlier call (a repeat is **never an error**) | none |
+| `already_complete` | every row was already final before this call, so there was nothing to cancel; **the job is not marked cancelled** (`cancel_requested` stays `false`) | none |
+
+```json
+{"job_id": "019a…", "status": "running", "complete": false, "caller_ref": "platform-job-42",
+ "counts": {"total": 10, "settled": 4, "pending": 2, "cancelled": 4},
+ "totals": {"submitted": 10, "settled": 4, "pending": 2, "duplicates": 1, "malformed": 1, "cancelled": 4,
+            "by_status": {"valid": 3, "invalid": 1, "risky": 0, "unknown": 0}},
+ "processing_paused": false, "cancel_requested": true, "cancel_outcome": "cancelled"}
+```
+
+**The arithmetic.** In every answer and every status read, `totals.submitted = totals.settled + totals.cancelled + totals.pending` (and the
+same in `counts`: `total = settled + cancelled + pending`). A job is **complete when every row is final, cancelled included**, and then
+`pending = 0` and **`submitted = settled + cancelled`**: every row has exactly one final state, and the rows the platform pays for are
+exactly `settled` (those with a verdict), never `cancelled`. `complete` becomes `true` once the in-flight rows have settled, which is
+when the listing is stable. The handler refuses to serve totals that break the identity (`contract_violation`).
+
+**A cancelled row in the results.** `GET /v1/jobs/{id}/results` serves it in the verdict object's shape, so a consumer that parses a
+verdict parses it, with a status and a reason of its own and **no verdict**:
+
+```json
+{"api_version": "v1", "status": "cancelled", "reason": "cancelled_by_caller", "confidence": 0, "recommendation": "review",
+ "email": "", "domain": "acmecorp.com", "flags": {}, "signals": {},
+ "meta": {"request_id": "", "checked_at": "", "latency_ms": 0, "policy": "cold-email", "policy_version": 1,
+          "verifier_ip": null, "node_id": null, "engine_version": null, "config_fingerprint": null, "from_cache": false},
+ "raw": null, "ordinal": 5, "item_id": "row-5"}
+```
+
+`status: "cancelled"` and `reason: "cancelled_by_caller"` are **not** members of the verdict vocabularies (`vocabularies.status` and
+`.reason` in `describe` are unchanged, and the LOG's and the cache's CHECK constraints still refuse them: a verdict is never cancelled). They are the
+words of their own vocabularies, `non_verdict_status` and `non_verdict_reason`, which `describe` publishes. A consumer that does not know
+them treats the status as `unknown` and the reason as opaque, as Door 1 already says of every unrecognised value. `confidence` is `0`, and
+`recommendation` carries the neutral `review` only so that the key holds a legal value: it is **not an assessment** (the address was never
+checked). The element carries no address (Door 3); its `domain` and `meta.policy*` are the work item's own.
+
+**What is proved where.** The cancel is held by `internal/api` `TestCancel_*` (in memory: the arithmetic, the listing, idempotency, tenancy, the
+element, the existing shapes unchanged, and the store-level suite for the claim, requeue, reclaim, stale settle and the drainer's gate, each with
+a paired control), by `TestPGCancel_*` over **real Postgres** (the same store suite, the races of a claim, a requeue and a reclaim against
+the cancel, and the fixture test below), by `store.TestRuntimeAsVerifyApp/cancel_job_lifecycle` (the statements as the runtime login) and by
+`migrate.TestMigrate_0020*`. **The exit test** (`TestPGCancel_ARunningJobStopsProbingAtTheSMTPFixture`, with an in-memory twin that needs no
+database): a 40-row job is cancelled over HTTP while it runs, the probes are **counted at a real SMTP listener** (a TCP server the test owns,
+counting `RCPT TO` per recipient on arrival): after the cancel returned at most the one probe whose gate preceded the commit reaches the
+listener, and the count is then constant for 22 queue polls; every recipient is probed at most once; the recipients probed are exactly the
+rows that settled and the rest are `cancelled`; `submitted = settled + cancelled`; a second cancel is `already_cancelled` with the same
+state; another caller's cancel is the 404 of an absent job; and the same job not cancelled ends with every item settled and every recipient
+probed once. **One honest limit:** the step the drainer calls to check one address is, in production, the orchestrator talking to a verifier
+**node** (Ruby truemail), which this module's Go CI does not start; in that test it is a client speaking real SMTP over a real TCP socket to the
+counting listener. The module's own socket-level node harness (`verifier-node/truemail-rack/test/p2`, `smtp_mock`) is Ruby, runs out of band and is
+not in CI; the cancel through the node itself is therefore not run by CI.
 
 ### Job ids and the results cursor are validated, not guessed (close-out A3)
 
 A `{id}` that is not a UUID (its canonical 8-4-4-4-12 form, hex digits of either case) is **`400 validation_failed`** with
-`details: [{"field":"id","issue":"malformed"}]` on **both** routes that take one, `GET /v1/jobs/{id}` and
-`GET /v1/jobs/{id}/results`, after authentication and **before the database is touched** (it used to reach Postgres and come back as a
+`details: [{"field":"id","issue":"malformed"}]` on **every** route that takes one (`GET /v1/jobs/{id}`, `GET /v1/jobs/{id}/results` and,
+since 0020, `POST /v1/jobs/{id}/cancel`), after authentication and **before the database is touched** (it used to reach Postgres and come back as a
 `500 internal_error`). A well-formed id that names no job, or another caller's job, is still the `404 not_found` of tenancy, and a
 known id works (`TestJobRoutes_ANonUUIDJobIDIs400WithTheEnvelope_AndNeverReachesTheStore`, one case per route, with those controls).
 A results `cursor` that is not one this service issued was already, and stays, `400 validation_failed` on field `cursor`
@@ -143,18 +237,35 @@ A results `cursor` that is not one this service issued was already, and stays, `
 
 ### `GET /v1/describe` (partial Tier 4)
 
-Authenticated like the bulk and job routes (a **per-caller key**; the legacy static token is refused, 401). It reads no database and holds no
+Authenticated like the bulk and job routes (a **per-caller key**; the legacy static token is refused, 401). It reads no database and serves no secret (the one thing it reads from outside the configuration is the PRESENCE of the vendor key variable, for `vendor_fallback`, below). The body is in the shape family of modules 2 and 3:
 secret. The body is in the shape family of modules 2 and 3:
 
 | Key | Content |
 |---|---|
 | `module`, `api_version` | `"verify"`, and `"v1"` derived from the served `/v1` routes (never typed; a table whose versioned routes disagree names none) |
-| `capabilities` | `sync_verify`, `bulk_verify`, `idempotent_bulk_create`, `job_totals`: `true`; `quote`, `run`, `report`: `false` (no verb parity was built; what is charged depends on the answer, so module 1 has nothing to quote) |
+| `capabilities` | `sync_verify`, `bulk_verify`, `idempotent_bulk_create`, `job_totals`, `job_cancel` (0020): `true`; `quote`, `run`, `report`: `false` (no verb parity was built; what is charged depends on the answer, so module 1 has nothing to quote) |
 | `routes[]` | every served route, **derived from the same table the router serves**: `{id, method, path, auth, description, request_schema_ref?, response_schema_ref?}`; `auth` is `per_caller_key`, `per_caller_key_or_legacy_token` or `none`. A served route cannot be undescribed and a described route cannot be unserved (`TestDescribe_EveryServedRouteIsDescribedAndNothingElse`, both directions, each with a paired control) |
 | `schemas` | JSON-schema-like fragments of every request and response body; where a value set exists the schema says `vocabulary: <name>` instead of repeating it. Held against **real responses** of the real handlers by `TestDescribe_SchemasMatchRealResponses` |
-| `vocabularies{}` | `{name: {source: "module_constant", values[], fields[]}}` for `status`, `reason`, `recommendation`, `failure_origin`, `smtp_skipped_reason`, `job_status`, `submit_status` and `detail_issue`. **Every value list is built from the code's own constants** (`internal/vocab`, the issue slugs of `errors.go`), never retyped; `TestDescribe_VocabulariesAndErrorCodesEqualTheCodesOwn` compares the endpoint with them and has a paired control (a value removed from the describe source turns it red). The node lifecycle (`provisioning`/`active`/…) is deliberately **not** published: it never appears in a response, and the two-vocabulary rule keeps mechanics out of the caller's view |
+| `vocabularies{}` | `{name: {source: "module_constant", values[], fields[]}}` for `status`, `reason`, `recommendation`, `failure_origin`, `smtp_skipped_reason`, `job_status`, `submit_status`, `detail_issue` and, since 0020, `non_verdict_status` (`cancelled`), `non_verdict_reason` (`cancelled_by_caller`) and `cancel_outcome` (`cancelled`, `already_cancelled`, `already_complete`). The first eight are unchanged: `status` and `reason` are what the LOG stores and stay the verdict vocabularies, and the words of a cancelled row live in the two `non_verdict_*` ones (`internal/vocab/cancel.go`). **Every value list is built from the code's own constants** (`internal/vocab`, the issue slugs of `errors.go`), never retyped; `TestDescribe_VocabulariesAndErrorCodesEqualTheCodesOwn` compares the endpoint with them and has a paired control (a value removed from the describe source turns it red). The node lifecycle (`provisioning`/`active`/…) is deliberately **not** published: it never appears in a response, and the two-vocabulary rule keeps mechanics out of the caller's view |
 | `error_codes[]` | `[{code, http_status}]` sorted by status then code, **derived from `codeStatus`**, the map the error serializer resolves a status from, so it can neither omit an emittable code nor invent one. The fixed message is not published |
 | `idempotency` | the contract above in machine form: the header, its pattern, the scope, the replay response header and the code a reused key answers with |
+| `vendor_fallback` | **additive** (0020, owner ruling C3): `{"reachable": <bool>}`. Can an answer from the external vendor (ZeroBounce) happen **now**? See below |
+
+**`vendor_fallback.reachable`.** `true` only when **every switch the external-fallback stage itself requires is on at this moment**: the
+fallback rung (`TM_FALLBACK_MODE=enabled`; `off` is the global-fallback-kill and forces `false` over everything else), the DPA confirmation
+(`TM_EXTERNAL_DPA_CONFIRMED=true`), the vendor key present in the environment variable the key dial names, a daily spend cap above zero
+(`TM_EXTERNAL_DAILY_SPEND_CAP`; `0`, the default, sends nothing), the adapter accepting its configuration (base URL, timeout), and the policy
+opting in (its `external` block names a vendor, is enabled and routes at least one residue class). It is computed **per request** (nothing is
+cached; the module has no hot reload, so a change of a dial is a restart, but the environment is read at each request) and it is
+**`external.Gate.Reachable()`, the one predicate the stage itself is wired from** (`internal/external/gate.go`;
+[`vendor-zerobounce.md`](vendor-zerobounce.md) §2a): `TestVendorGate_*` and `TestStage_CallsTheVendorExactlyWhenTheGateIsReachable` run the
+real wiring and the real stage over every switch and require a vendor request exactly when the field says `true`. **A caller learns whether,
+never how**: the object carries no key, no variable name, no reason and no word that says which switch is off (PROJECT_RULES §3: no mechanics or cost structure
+in a caller-facing field). It is about **configuration**, not state: it does not read the database, so it says nothing about the day's spend already
+used against the cap or an open circuit breaker, and nothing about whether a particular address reaches the stage (only a residue verdict does). It is what a
+caller deciding whether a job should reserve the vendor's price at preview and confirm needs, never a promise that a vendor answer will happen.
+Held by `TestDescribeVendorFallback_*` (every switch off alone is `false`, all on is `true`, the same server flips when the environment does, no
+secret in the body, no other top-level key of `describe` changed).
 
 The body holds no secret (`TestDescribe_HoldsNoSecret` wires run-time-generated canaries for every secret the server holds and scans the
 body, with a control that finds a planted one).

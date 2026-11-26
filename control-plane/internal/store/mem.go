@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/coldmail-verify/control-plane/internal/vocab"
 )
 
 // MemStore is a race-safe in-memory Store.
@@ -606,7 +608,8 @@ func (m *MemStore) DequeueReady(_ context.Context, workerID string, limit int, n
 	}
 	var ready []WorkItemRow
 	for _, w := range m.workItems {
-		if (w.Status == "ready" || w.Status == "waiting_retry") && !now.Before(w.NotBefore) {
+		// 0020: an item of a CANCELLED job is never leased (PG: the same statement's NOT EXISTS on jobs.cancelled_at, beside the status predicate).
+		if (w.Status == "ready" || w.Status == "waiting_retry") && !now.Before(w.NotBefore) && !m.jobCancelledLocked(w.JobID) {
 			ready = append(ready, w)
 		}
 	}
@@ -740,6 +743,10 @@ func (m *MemStore) RequeueWorkItem(_ context.Context, itemID, workerID string, n
 	w.LastReason = reason
 	w.LockedBy = ""
 	w.LockedAt = time.Time{}
+	if m.jobCancelledLocked(w.JobID) {
+		// 0020: a requeue is a new probe waiting to happen; for a cancelled job the item ends here, free (PG: foldRequeuedIntoCancelled).
+		w = cancelItemLocked(w, m.now().UTC())
+	}
 	m.workItems[itemID] = w
 	if attempt.ID != "" {
 		m.attempts = append(m.attempts, attempt)
@@ -762,6 +769,10 @@ func (m *MemStore) ReclaimExpiredLeases(_ context.Context, leaseTTL time.Duratio
 			}
 			w.LockedBy = ""
 			w.LockedAt = time.Time{}
+			if m.jobCancelledLocked(w.JobID) {
+				// 0020: a lease expiry never turns a cancelled job's item back into work (PG: foldRequeuedIntoCancelled).
+				w = cancelItemLocked(w, m.now().UTC())
+			}
 			m.workItems[id] = w
 			n++
 		}
@@ -837,7 +848,7 @@ func (m *MemStore) JobCompletion(_ context.Context, jobID, ownerUserID string) (
 	}
 	complete := true
 	for _, w := range m.workItems {
-		if w.JobID == jobID && w.Status != "settled" && w.Status != "dead" {
+		if w.JobID == jobID && !isFinalWorkItemStatus(w.Status) { // settled | dead | cancelled (0020)
 			complete = false
 			break
 		}
@@ -899,10 +910,16 @@ func (m *MemStore) ListJobResults(_ context.Context, jobID, ownerUserID, cursor 
 			res.Verdict = logByID[r.VerificationID]
 		} else {
 			w, ok := m.workItems[r.WorkItemID]
-			if !ok || (w.Status != "settled" && w.Status != "dead") || w.VerificationID == "" {
+			switch {
+			case ok && w.Status == vocab.StatusCancelled:
+				// 0020: a cancelled row is served with NO verdict; the three facts the work item itself holds ride in Verdict (PG: the CASE columns).
+				res.WorkItemID, res.EmailHash, res.Cancelled = w.ID, w.EmailHash, true
+				res.Verdict = VerificationRow{Domain: w.Domain, PolicyKey: w.PolicyKey, PolicyVersion: w.PolicyVersion}
+			case !ok || (w.Status != "settled" && w.Status != "dead") || w.VerificationID == "":
 				continue // no outcome yet
+			default:
+				res.WorkItemID, res.EmailHash, res.Verdict = w.ID, w.EmailHash, logByID[w.VerificationID]
 			}
-			res.WorkItemID, res.EmailHash, res.Verdict = w.ID, w.EmailHash, logByID[w.VerificationID]
 		}
 		if len(out) == limit {
 			// One more qualifying row exists, so another page does too. The cursor is the last row

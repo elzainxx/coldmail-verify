@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -98,6 +99,16 @@ type JobReader interface {
 
 var _ JobReader = (store.Store)(nil) // the store satisfies the reader, snapshot included
 
+// JobCanceller cancels a bulk job on behalf of its owner (0020, ADR-0023; POST /v1/jobs/{id}/cancel; satisfied by store.Store). It is a SEPARATE interface
+// from JobReader on purpose: a reader cannot change anything, a canceller can, and a server whose job store is read-only (a test fake) must answer the
+// cancel route with 503 rather than appear to cancel. WithBulk attaches it when the job store implements it. Like every job method it takes ownerUserID,
+// and a job that is not the caller's is known=false, indistinguishable from an absent one.
+type JobCanceller interface {
+	CancelJob(ctx context.Context, jobID, ownerUserID string) (outcome vocab.CancelOutcome, known bool, err error)
+}
+
+var _ JobCanceller = (store.Store)(nil) // the store satisfies the canceller
+
 // callerIDKey is the context key under which an authenticated caller_id is stashed (never PII —
 // GAP-36; the platform holds the user↔caller_id map). Distinct type so it can't collide.
 type callerIDKey struct{}
@@ -111,10 +122,14 @@ type Server struct {
 	callerAuth   CallerAuth    // nil => per-caller auth not wired (legacy static token governs)
 	bulk         BulkSubmitter // nil => bulk endpoint unavailable (returns 503)
 	jobs         JobReader     // nil => job endpoints unavailable
+	canceller    JobCanceller  // nil => the cancel route answers 503 (set by WithBulk when the job store can cancel)
 	pinger       Pinger        // nil => no DB reachable; /readyz reports db:false (item 10)
 	bulkMaxAddrs int           // §7.5 submission cap; 0 => the built-in safe hard cap (dial UNSET)
 	defPolicy    *policy.Definition
 	now          func() time.Time
+	// getenv is the environment lookup behind vendor_fallback.reachable (the vendor key is looked up, by PRESENCE only, in the variable the key dial names).
+	// os.Getenv in production; WithEnv replaces it so a test can flip the key without touching the process environment.
+	getenv func(string) string
 
 	// The queue part of readiness is DECLARED, never defaulted: queueDeclared is false on every server
 	// that never called WithQueueStatus, and such a server's /readyz is exactly what it was before this
@@ -127,7 +142,14 @@ type Server struct {
 // New wires the server. A nil hasher/verifier is allowed for a build smoke (no pepper / no
 // DB); /readyz reports "not ready" and /v1/verify returns 503 rather than pretending.
 func New(cfg config.Config, sec *secrets.Secrets, hasher *hash.Hasher) *Server {
-	return &Server{cfg: cfg, secrets: sec, hasher: hasher, now: time.Now}
+	return &Server{cfg: cfg, secrets: sec, hasher: hasher, now: time.Now, getenv: os.Getenv}
+}
+
+// WithEnv replaces the environment lookup GET /v1/describe uses to see whether the vendor key variable is set (default os.Getenv). A nil lookup is an empty
+// environment. Only the PRESENCE of the key is ever read from it; the value is neither stored nor served.
+func (s *Server) WithEnv(getenv func(string) string) *Server {
+	s.getenv = getenv
+	return s
 }
 
 // WithVerifier attaches the orchestrator + the default policy (the real /v1/verify path).
@@ -163,6 +185,10 @@ func (s *Server) WithCallerAuth(c CallerAuth) *Server {
 func (s *Server) WithBulk(b BulkSubmitter, j JobReader, maxAddrs int) *Server {
 	s.bulk = b
 	s.jobs = j
+	s.canceller = nil
+	if c, ok := j.(JobCanceller); ok { // the production store and the in-memory store both cancel; a read-only fake does not (the route is then 503)
+		s.canceller = c
+	}
 	if maxAddrs > 0 {
 		s.bulkMaxAddrs = maxAddrs
 	}
@@ -242,6 +268,8 @@ func (s *Server) Routes() []Route {
 		{"POST /v1/verify/bulk", s.handleBulkSubmit},
 		{"GET /v1/jobs/{id}", s.handleJobStatus},
 		{"GET /v1/jobs/{id}/results", s.handleJobResults},
+		// 0020 (owner ruling C2, ADR-0023): cancel a bulk job. Authenticated and tenant-scoped exactly like the two reads above; idempotent.
+		{"POST /v1/jobs/{id}/cancel", s.handleJobCancel},
 		// 0019 (partial Tier 4, owner ruling OD-6/OD-8): the module's self-description, in the shape family of modules 2 and 3 (describe.go).
 		{"GET /v1/describe", s.handleDescribe},
 		{"GET /healthz", s.handleHealthz},
@@ -598,11 +626,21 @@ func (s *Server) handleJobStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, codeNotFound, "job absent, or owned by a different caller (tenancy scoping, D1)")
 		return
 	}
-	job, complete, totals := snap.Job, snap.Complete, snap.Totals
-	if err := checkTotals(totals); err != nil {
+	body, err := s.jobStatusBody(jobID, snap)
+	if err != nil {
 		// The store handed back numbers that contradict each other. Say so (500) rather than serve a total a caller would act on.
 		writeErr(w, codeContractViolation, "job status: the totals are inconsistent: "+err.Error())
 		return
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
+// jobStatusBody builds the answer of GET /v1/jobs/{id} from ONE snapshot, and is also the body of the cancel route's answer (which adds `cancel_outcome`), so
+// the two can never describe a job differently. It refuses (error) a snapshot whose totals break their identities (checkTotals).
+func (s *Server) jobStatusBody(jobID string, snap store.JobSnapshot) (map[string]any, error) {
+	job, complete, totals := snap.Job, snap.Complete, snap.Totals
+	if err := checkTotals(totals); err != nil {
+		return nil, err
 	}
 	total, settled := job.TotalCount, totals.Settled
 	status := job.Status
@@ -618,23 +656,84 @@ func (s *Server) handleJobStatus(w http.ResponseWriter, r *http.Request) {
 	// same derivation also appears on the 202 submit envelope.
 	//
 	// counts are over INPUT ROWS (0018, A2): total = every row of the submission (malformed and duplicate
-	// rows included), settled = the rows that have an outcome (their work item is terminal, or they are
-	// malformed), pending = total - settled. Duplicates inside one job share a work item, so they settle
-	// with it and pending reaches 0 exactly when the job is complete (it used to stay above 0 for ever on a
-	// job with duplicates). A job submitted before 0018 keeps its old total, which can exceed its rows.
-	writeJSON(w, http.StatusOK, map[string]any{
+	// rows included), settled = the rows that have a verdict (their work item is settled or dead, or they are
+	// malformed), cancelled = the rows whose check never began because the job was cancelled (0020: no
+	// verdict, free; 0 for every job never cancelled), pending = total - settled - cancelled. Duplicates inside
+	// one job share a work item, so they settle with it and pending reaches 0 exactly when the job is complete
+	// (it used to stay above 0 for ever on a job with duplicates). A job submitted before 0018 keeps its old
+	// total, which can exceed its rows.
+	return map[string]any{
 		"job_id":     jobID,
 		"status":     status,
 		"complete":   complete,
 		"caller_ref": job.CallerRef, // echoed opaque (§7.6)
-		"counts":     map[string]int{"total": total, "settled": settled, "pending": total - settled},
+		"counts":     map[string]int{"total": total, "settled": settled, "pending": total - settled - totals.Cancelled, "cancelled": totals.Cancelled},
 		// ADDITIVE (0019, owner ruling OD-6/OD-8): the job's totals over its input rows, from the same snapshot as everything above. Defined
-		// exactly in Docs/api-contract.md; the identities submitted = settled + pending and settled = sum(by_status) hold in every response.
+		// exactly in Docs/api-contract.md; the identities submitted = settled + cancelled + pending and settled = sum(by_status) hold in every
+		// response (cancelled is 0 until a job is cancelled, so every pre-0020 reading of them is unchanged).
 		"totals": totalsJSON(totals),
 		// Same live derivation as the submit envelope: never stored, so releasing the rung
 		// immediately stops every job from claiming to be paused.
 		"processing_paused": s.cfg.KillSwitch.VerdictProductionPaused(),
-	})
+		// ADDITIVE (0020, ADR-0023): true once the caller cancelled the job (jobs.cancelled_at). A boolean and not a job `status` word, for the reason
+		// processing_paused is one: the job statuses are a closed persisted set, and "cancel requested" is a statement about what happened to the job.
+		// Rows already in flight may still be finishing while it is true; `complete` says when everything is final.
+		"cancel_requested": !job.CancelledAt.IsZero(),
+	}, nil
+}
+
+// handleJobCancel is POST /v1/jobs/{id}/cancel (0020, owner ruling C2, ADR-0023): cancel a bulk job. Authenticated with a PER-CALLER key and scoped to the key's
+// owner exactly like the two job reads (a job that is another caller's is the SAME 404 as a job that does not exist), IDEMPOTENT (a repeat is a 200 that
+// changes nothing; a job that had already finished is a 200 that says so), and it never takes a body.
+//
+// WHAT IT DOES: every row of the job whose check has not been claimed (not leased to the drainer, not being probed) becomes a `cancelled` row: terminal,
+// free, no verdict. Rows already leased or in flight finish and settle normally. The job is `complete` when every row is final, cancelled included, and
+// `totals.submitted = totals.settled + totals.cancelled` then. The answer is the job's status (the same body as GET /v1/jobs/{id}, from one consistent read
+// taken after the cancel) plus `cancel_outcome` (vocab.CancelOutcomes): cancelled | already_cancelled | already_complete.
+//
+// It is NOT stopped by kill-switch Rung 4: cancelling takes no work and produces no verdict; it only withdraws queued work, which is what an operator who
+// paused the drainer would want a caller to be able to do.
+func (s *Server) handleJobCancel(w http.ResponseWriter, r *http.Request) {
+	_, ownerUserID, ok := s.authenticate(r, true)
+	if !ok {
+		writeErr(w, codeUnauthenticated, "auth rejected: no valid per-caller key or legacy token")
+		return
+	}
+	jobID := r.PathValue("id")
+	if !isUUID(jobID) {
+		writeErr(w, codeValidationFailed, "job cancel: the job id in the path is not a UUID", fieldDetail{Field: "id", Issue: issueMalformed})
+		return
+	}
+	if s.jobs == nil || s.canceller == nil {
+		writeErr(w, codeUnavailable, "orchestrator or policy not wired (no DB/pepper)")
+		return
+	}
+	outcome, known, err := s.canceller.CancelJob(r.Context(), jobID, ownerUserID)
+	if err != nil {
+		writeErr(w, codeInternalError, "job cancel: store write failed")
+		return
+	}
+	if !known {
+		// The same 404, byte for byte, as the status and results routes give for "absent" and for "not yours" (D1: never a 403, which would confirm the id).
+		writeErr(w, codeNotFound, "job absent, or owned by a different caller (tenancy scoping, D1)")
+		return
+	}
+	snap, known, err := s.jobs.JobStatusSnapshot(r.Context(), jobID, ownerUserID)
+	if err != nil {
+		writeErr(w, codeInternalError, "job cancel: snapshot read failed")
+		return
+	}
+	if !known {
+		writeErr(w, codeNotFound, "job absent, or owned by a different caller (tenancy scoping, D1)")
+		return
+	}
+	body, err := s.jobStatusBody(jobID, snap)
+	if err != nil {
+		writeErr(w, codeContractViolation, "job cancel: the totals are inconsistent: "+err.Error())
+		return
+	}
+	body["cancel_outcome"] = string(outcome)
+	writeJSON(w, http.StatusOK, body)
 }
 
 // handleJobResults is GET /v1/jobs/{id}/results?cursor=…&limit=… (§7.1): the settled verdicts,
@@ -713,6 +812,13 @@ func (s *Server) handleJobResults(w http.ResponseWriter, r *http.Request) {
 	// below, and fails the page rather than being papered over. `email` stays blank for every row (Door 3).
 	results := make([]bulkResultElement, 0, len(rows))
 	for _, row := range rows {
+		if row.Cancelled {
+			// 0020 (ADR-0023): a row whose check never began because the job was cancelled has NO verdict and no LOG row, so there is nothing to refuse
+			// on contract: it is served in the Door-1 shape with status "cancelled" / reason "cancelled_by_caller" (cancelledResponse), which Valid()
+			// deliberately rejects because a VERDICT is never cancelled. Every other element is checked exactly as before.
+			results = append(results, bulkResultElement{Response: cancelledResponse(row), ItemID: row.ItemID, Ordinal: row.Ordinal, DuplicateOf: row.DuplicateOf})
+			continue
+		}
 		v := verdictFromRow(row.Verdict)
 		if !v.Valid() {
 			// Same code as the sync path's Door-1 refusal, for the same reason: this is not generic

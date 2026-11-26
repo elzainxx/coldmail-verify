@@ -247,6 +247,22 @@ func (dr *Drainer) TickOnce(ctx context.Context) bool { return dr.tick(ctx) }
 // (another attempt owns the item — GAP-37): we log at debug level and move on; the item is NOT ours
 // to transition.
 func (dr *Drainer) drainOne(ctx context.Context, it store.WorkItemRow) {
+	// THE CANCEL GATE (0020, ADR-0023). A tick leases a BATCH and drains it one item after another, so an item can sit leased for a while before its turn.
+	// "No probe starts after the cancel committed" must hold for it too: if its job was cancelled meanwhile, the item ends as `cancelled` (free, plaintext
+	// purged) and nothing is probed. Only items with a job can be cancelled. The store does it in ONE statement, so the decision and the transition cannot be
+	// separated; a probe whose gate passed BEFORE the cancel committed is in flight, and finishes and settles as it always did.
+	//
+	// On a store error the item is left leased and NOT probed (fail toward not probing: the lease TTL puts it back, and the next claim gates it again).
+	if it.JobID != "" {
+		released, err := dr.d.Store.ReleaseCancelledWorkItem(ctx, it.ID, dr.d.WorkerID)
+		if err != nil {
+			log.Printf("queue drainer: cancel gate failed for item %s (left leased, not probed): %v", it.ID, err)
+			return
+		}
+		if released {
+			return
+		}
+	}
 	def, err := dr.d.Policy.Resolve(ctx, it.PolicyKey, it.PolicyVersion)
 	if err != nil {
 		dr.errorRetry(ctx, it, "policy_unavailable")

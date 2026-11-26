@@ -93,13 +93,14 @@ func totalsJSON(t store.JobTotals) map[string]any {
 		"pending":    t.Pending,
 		"duplicates": t.Duplicates,
 		"malformed":  t.Malformed,
+		"cancelled":  t.Cancelled, // ADDITIVE (0020): rows whose check never began because the job was cancelled; no verdict, free; 0 until a job is cancelled
 		"by_status":  by,
 	}
 }
 
-// checkTotals verifies the identities the contract promises before the totals are served: submitted = settled + pending, settled = the sum of
-// by_status, and every number is a count. A store that breaks one is answered with contract_violation rather than served: a total a caller bills
-// on must not be one this service knows to be wrong.
+// checkTotals verifies the identities the contract promises before the totals are served: submitted = settled + cancelled + pending (0020; cancelled is 0
+// for every job never cancelled, which is the identity every earlier reading stated), settled = the sum of by_status, and every number is a count. A
+// store that breaks one is answered with contract_violation rather than served: a total a caller bills on must not be one this service knows to be wrong.
 func checkTotals(t store.JobTotals) error {
 	sum := 0
 	for k, n := range t.ByStatus {
@@ -112,10 +113,10 @@ func checkTotals(t store.JobTotals) error {
 		sum += n
 	}
 	switch {
-	case t.Submitted < 0 || t.Settled < 0 || t.Pending < 0 || t.Duplicates < 0 || t.Malformed < 0:
+	case t.Submitted < 0 || t.Settled < 0 || t.Pending < 0 || t.Duplicates < 0 || t.Malformed < 0 || t.Cancelled < 0:
 		return fmt.Errorf("a total is negative")
-	case t.Submitted != t.Settled+t.Pending:
-		return fmt.Errorf("submitted %d != settled %d + pending %d", t.Submitted, t.Settled, t.Pending)
+	case t.Submitted != t.Settled+t.Cancelled+t.Pending:
+		return fmt.Errorf("submitted %d != settled %d + cancelled %d + pending %d", t.Submitted, t.Settled, t.Cancelled, t.Pending)
 	case sum != t.Settled:
 		return fmt.Errorf("sum(by_status) %d != settled %d", sum, t.Settled)
 	case t.Duplicates+t.Malformed > t.Submitted:

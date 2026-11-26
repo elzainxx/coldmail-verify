@@ -228,22 +228,38 @@ type zbFlight struct {
 	err  error
 }
 
-// NewZeroBounce builds the adapter. Errors are static (they never contain the key or the URL).
-func NewZeroBounce(cfg ZeroBounceConfig) (*ZeroBounce, error) {
-	key := strings.TrimSpace(cfg.APIKey)
-	if key == "" {
-		return nil, errors.New("external: zerobounce API key is empty")
-	}
+// checkZeroBounceConfig is the ONE validation of the non-secret half of a ZeroBounceConfig (the base URL and the timeout): NewZeroBounce builds from what it
+// returns, and CheckZeroBounceConfig (the reachability gate, gate.go) asks only whether it would. Errors are static.
+func checkZeroBounceConfig(cfg ZeroBounceConfig) (*url.URL, time.Duration, error) {
 	base, err := ParseZeroBounceBaseURL(cfg.BaseURL, cfg.AllowLoopbackHTTP)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	timeout := cfg.Timeout
 	if timeout == 0 {
 		timeout = ZeroBounceDefaultTimeout
 	}
 	if timeout < 0 || timeout > ZeroBounceMaxTimeout {
-		return nil, errors.New("external: zerobounce timeout must be at most 60s")
+		return nil, 0, errors.New("external: zerobounce timeout must be at most 60s")
+	}
+	return base, timeout, nil
+}
+
+// CheckZeroBounceConfig reports whether NewZeroBounce would accept cfg's base URL and timeout (the key is not looked at). nil = it would.
+func CheckZeroBounceConfig(cfg ZeroBounceConfig) error {
+	_, _, err := checkZeroBounceConfig(cfg)
+	return err
+}
+
+// NewZeroBounce builds the adapter. Errors are static (they never contain the key or the URL).
+func NewZeroBounce(cfg ZeroBounceConfig) (*ZeroBounce, error) {
+	key := strings.TrimSpace(cfg.APIKey)
+	if key == "" {
+		return nil, errors.New("external: zerobounce API key is empty")
+	}
+	base, timeout, err := checkZeroBounceConfig(cfg)
+	if err != nil {
+		return nil, err
 	}
 	now := cfg.Now
 	if now == nil {

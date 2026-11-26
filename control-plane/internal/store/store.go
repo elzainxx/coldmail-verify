@@ -16,6 +16,8 @@ import (
 	"errors"
 	"strconv"
 	"time"
+
+	"github.com/coldmail-verify/control-plane/internal/vocab"
 )
 
 // VerificationRow is the append-only LOG row (P1 §3.2.2), full provenance surface. This is
@@ -205,22 +207,22 @@ type MetricRow struct {
 // never holds the DR-4 key). The plaintext lives only in the queue/orchestrator layer at attempt
 // time; AddrCiphertext is NULLed in the settlement transaction (§5.3 step 4).
 type WorkItemRow struct {
-	ID                string    // UUIDv7 — the lease unit AND the AEAD AAD (queue layer seals against it)
-	IdempotencyKey    []byte    // sha256(email_hash‖policy_key‖policy_version‖config_fingerprint) — §5.1
-	JobID             string    // owning bulk job; "" => a singular queued check
-	Domain            string    // in-clear (Door 3) — group-by-domain ordering + P4 sticky key
-	EmailHash         []byte    // Door-3 identity for cache lookup + LOG join
+	ID                string // UUIDv7 — the lease unit AND the AEAD AAD (queue layer seals against it)
+	IdempotencyKey    []byte // sha256(email_hash‖policy_key‖policy_version‖config_fingerprint) — §5.1
+	JobID             string // owning bulk job; "" => a singular queued check
+	Domain            string // in-clear (Door 3) — group-by-domain ordering + P4 sticky key
+	EmailHash         []byte // Door-3 identity for cache lookup + LOG join
 	PolicyKey         string
 	PolicyVersion     int
 	ConfigFingerprint string
-	Status            string // ready | in_flight | waiting_retry | settled | dead (§3.5)
+	Status            string // ready | in_flight | waiting_retry | settled | dead (§3.5) | cancelled (0020: terminal, free, never probed, no verdict)
 	Attempt           int
 	NotBefore         time.Time
 	LockedBy          string
 	LockedAt          time.Time
 	LastReason        string
-	VerificationID    string    // FK-less; set at settle (GAP-33). Non-empty => already settled.
-	AddrCiphertext    []byte    // DR-4 AES-256-GCM ciphertext of the plaintext address; NULL post-settle
+	VerificationID    string // FK-less; set at settle (GAP-33). Non-empty => already settled.
+	AddrCiphertext    []byte // DR-4 AES-256-GCM ciphertext of the plaintext address; NULL post-settle
 	CreatedAt         time.Time
 	SettledAt         time.Time
 }
@@ -247,6 +249,9 @@ type JobRow struct {
 	// owner (a job submitted before ownership was recorded): it matches NO caller, so legacy rows
 	// are read-CLOSED, not read-open. DISTINCT from CallerRef, which is untrusted body text.
 	OwnerUserID string
+	// CancelledAt is when the caller cancelled the job (0020, POST /v1/jobs/{id}/cancel); the zero time means "never cancelled". Set once, in the
+	// transaction that moved the job's not-yet-claimed work items to `cancelled`. Written ONLY by CancelJob (RecordJob / CreateJob ignore it).
+	CancelledAt time.Time
 }
 
 // WorkItemAttemptRow is one per-attempt transcript (OQ-P5-8) — append-only, distinct from the
@@ -286,6 +291,9 @@ type WorkItemResult struct {
 	// DuplicateOf is the ordinal of the FIRST row of the job with the same address (nil on a first row and on
 	// a malformed row, which is never a duplicate). Such a row shares that row's work item and verdict.
 	DuplicateOf *int
+	// Cancelled marks a row whose work item was cancelled before its check began (0020): there is NO verdict. Verdict is then EMPTY except for the three
+	// facts the work item itself holds (Domain, PolicyKey, PolicyVersion), so the handler can serve the element without a LOG row. WorkItemID is set.
+	Cancelled bool
 }
 
 // JobRowEntry is one input row of a bulk job as recorded in verify.job_rows (0018). It holds no address and
@@ -358,14 +366,17 @@ type JobSubmission struct {
 // JobTotals are the totals of one job over its INPUT ROWS, all computed from ONE consistent read (one statement / one lock acquisition), so the
 // identities below hold in every response:
 //
-//	Submitted = Settled + Pending
+//	Submitted = Settled + Cancelled + Pending
 //	Settled   = sum(ByStatus)               (every settled row has a verdict, and every verdict has one of the four statuses)
 //
-// Submitted is the number of rows the job recorded; Settled the rows that have an outcome (a malformed row, or a row whose work item is settled
-// or dead); Pending the rest; Duplicates the rows that repeat an earlier row's address (each shares that row's work item); Malformed the rows that
-// did not normalise. ByStatus holds one key per verdict status (all four, zero included) counting the SETTLED rows.
+// Submitted is the number of rows the job recorded; Settled the rows that have a VERDICT (a malformed row, or a row whose work item is settled or
+// dead); Cancelled the rows whose work item was cancelled before its check began (0020: no verdict, free; always 0 for a job never cancelled);
+// Pending the rest; Duplicates the rows that repeat an earlier row's address (each shares that row's work item); Malformed the rows that did not
+// normalise. ByStatus holds one key per verdict status (all four, zero included) counting the SETTLED rows. A COMPLETE job has Pending = 0, so
+// Submitted = Settled + Cancelled. Before 0020 Cancelled did not exist and every identity read as it always did (Cancelled = 0).
 type JobTotals struct {
 	Submitted, Settled, Pending, Duplicates, Malformed int
+	Cancelled                                          int
 	ByStatus                                           map[string]int
 }
 
@@ -467,13 +478,13 @@ type SendOutcomeRow struct {
 	Raw            []byte    // untouched provider event (jsonb) — the fidelity copy exclusions re-audit against
 
 	// P7-owned classifier annotations (migration 0012). Set at ingestion, AFTER the join classifies it.
-	CalibrationClass string // "invalid_signal"|"valid_signal"|"zero_information"|"excluded"|"" (unclassified)
-	IngestError      string // "" (clean) | "unknown_verification_id"|"sent_before_verdict"|"malformed"|"unauthenticated"
-	IsExternalVerified bool // the joined verdict was reason=external_verified (bucket SEPARATELY, §5.2/GAP-54)
-	ResidueClass     string // the P6 residue class of the joined rented verdict (external bucket key); "" if SMTP-earned
-	Vendor           string // the vendor of the joined rented verdict (external bucket key); "" if SMTP-earned
-	FromCache        bool   // the joined verdict was from_cache=true (calibration-excluded, §4.4)
-	IngestedAt       time.Time
+	CalibrationClass   string // "invalid_signal"|"valid_signal"|"zero_information"|"excluded"|"" (unclassified)
+	IngestError        string // "" (clean) | "unknown_verification_id"|"sent_before_verdict"|"malformed"|"unauthenticated"
+	IsExternalVerified bool   // the joined verdict was reason=external_verified (bucket SEPARATELY, §5.2/GAP-54)
+	ResidueClass       string // the P6 residue class of the joined rented verdict (external bucket key); "" if SMTP-earned
+	Vendor             string // the vendor of the joined rented verdict (external bucket key); "" if SMTP-earned
+	FromCache          bool   // the joined verdict was from_cache=true (calibration-excluded, §4.4)
+	IngestedAt         time.Time
 }
 
 // VerdictJoin is the projection of a verifications row the ingestion join needs (§3.1/§3.3/§4.4) — the
@@ -523,8 +534,8 @@ type BucketAggregate struct {
 	MXProvider   string
 	Vendor       string // non-"" => an external-verified bucket (measured separately, GAP-54)
 	ResidueClass string
-	QualifyingN  int     // calibratable outcomes in this bucket (invalid_signal + weighted valid_signal)
-	InvalidN     int     // invalid_signal (mailbox_not_found) outcomes — the numerator (§8.1)
+	QualifyingN  int // calibratable outcomes in this bucket (invalid_signal + weighted valid_signal)
+	InvalidN     int // invalid_signal (mailbox_not_found) outcomes — the numerator (§8.1)
 }
 
 // AccuracyRow is the §8 per-provider accuracy read: of valid-labeled verdicts that got a calibratable
@@ -755,7 +766,20 @@ type Store interface {
 	// now>=not_before) via FOR UPDATE SKIP LOCKED, in group-by-domain order (§6.2), setting
 	// status='in_flight', locked_by=workerID, locked_at=now. The caller runs each through the
 	// UNCHANGED P4 router+gates (§8) and then settles/requeues via the CAS methods below.
+	//
+	// CANCELLATION (0020): an item of a CANCELLED job is never leased, and that is decided IN THE SAME STATEMENT that leases (the statement's own
+	// predicate: status IN (ready, waiting_retry) AND the job is not cancelled), so no interleaving of a cancel and a claim can hand out an item after the
+	// cancel committed: a claim that overlaps the cancel either leased the item before the cancel committed (the lease is then the cancel's "in flight":
+	// it finishes) or finds it `cancelled`.
 	DequeueReady(ctx context.Context, workerID string, limit int, now time.Time) ([]WorkItemRow, error)
+
+	// ReleaseCancelledWorkItem is the drainer's gate immediately BEFORE a probe starts (0020). If the item (leased to workerID, still in_flight) belongs
+	// to a CANCELLED job, it is moved to `cancelled` in one statement (plaintext purged, lease cleared) and released=true: the caller must NOT probe it.
+	// Otherwise (the job is not cancelled, the item has no job, or the lease is no longer this worker's) it changes nothing and returns released=false:
+	// the caller proceeds exactly as it always did, a lost lease being discovered, as before, by the settle CAS. It exists because the drainer leases a
+	// BATCH and checks its items one after another: an item leased before a cancel committed but not yet started is not "in flight" in any sense that
+	// matters, and "no probe starts after the cancel committed" has to hold for it too.
+	ReleaseCancelledWorkItem(ctx context.Context, itemID, workerID string) (released bool, err error)
 
 	// SettleWorkItem is the GAP-37/33/38/42 conditional-CAS settlement (§5.3 + P6 §5.4), all in ONE
 	// transaction:
@@ -794,6 +818,10 @@ type Store interface {
 	// status='in_flight'; then INSERT the attempt row. bumpAttempt is false for a rate_limited /
 	// no-eligible-node capacity wait (§4.6/OQ-P5-7 — a capacity wait must not burn the greylist
 	// retry budget) and true for a provider-transient (greylist/timeout). Zero rows => ErrLeaseLost.
+	//
+	// CANCELLATION (0020): a requeue is a NEW probe waiting to happen, so a requeue of an item whose job is CANCELLED ends the item as `cancelled`
+	// (free, plaintext purged) instead of `waiting_retry`; the attempt row is still appended. The job's cancelled-ness is read under a share lock on
+	// the job row, which the cancel takes exclusively, so a requeue and a cancel that overlap cannot both miss each other.
 	RequeueWorkItem(ctx context.Context, itemID, workerID string, notBefore time.Time, reason string, bumpAttempt bool, attempt WorkItemAttemptRow) error
 
 	// ReclaimExpiredLeases resets in_flight items whose lease is older than leaseTTL back to
@@ -801,6 +829,9 @@ type Store interface {
 	// lease (§5.2). The lease TTL MUST exceed the brain's max SMTP deadline (GAP-37) so a live
 	// attempt never loses its lease — a reclaim then provably means the holder is dead. Returns the
 	// count reclaimed (for observability / the drainer-liveness alert).
+	//
+	// CANCELLATION (0020): a reclaimed item whose job is CANCELLED ends as `cancelled` rather than `ready` / `waiting_retry` (same protocol as
+	// RequeueWorkItem), so a lease expiry can never turn a cancelled job's item back into work. The count returned is the items reclaimed, cancelled or not.
 	ReclaimExpiredLeases(ctx context.Context, leaseTTL time.Duration, now time.Time) (reclaimed int, err error)
 
 	// GetWorkItem reads one work-item by id (progress/debugging). known=false => no such row.
@@ -831,24 +862,26 @@ type Store interface {
 	GetJob(ctx context.Context, jobID, ownerUserID string) (job JobRow, known bool, err error)
 
 	// JobCompletion judges completion AUTHORITATIVELY (§7.3/GAP-38): complete iff
-	// NOT EXISTS(work_items WHERE job_id=jobID AND status NOT IN ('settled','dead')) — computed from the
-	// WORK ITEMS, never from a counter. total is the job's INPUT ROWS (jobs.total_count, 0018: malformed
-	// and duplicate rows included). settled counts ROWS (job_rows) that have an outcome: the rows whose
+	// NOT EXISTS(work_items WHERE job_id=jobID AND status NOT IN ('settled','dead','cancelled')) — computed from the
+	// WORK ITEMS, never from a counter (0020: a cancelled item is final too). total is the job's INPUT ROWS (jobs.total_count, 0018: malformed
+	// and duplicate rows included). settled counts ROWS (job_rows) that have a VERDICT: the rows whose
 	// work item is settled|dead, plus the malformed rows (their invalid/invalid_syntax verdict exists from
-	// the moment of submission). So total-settled (the status route's `pending`) reaches 0 when the job is
-	// complete, duplicates included. SCOPED TO ITS OWNER: a job owned by another caller returns
+	// the moment of submission). So total-settled reaches 0 when the job is complete UNLESS rows were cancelled
+	// (0020): cancelled rows are not settled, and JobStatusSnapshot (which the status route is built from) is what
+	// reports them (JobTotals.Cancelled). SCOPED TO ITS OWNER: a job owned by another caller returns
 	// ErrNotWired, exactly as a nonexistent one does.
 	JobCompletion(ctx context.Context, jobID, ownerUserID string) (complete bool, total, settled int, err error)
 
 	// JobStatusSnapshot reads everything GET /v1/jobs/{id} reports in ONE consistent read (0019, owner ruling OD-6/OD-8): the job row, whether it
 	// is complete (NOT EXISTS a non-terminal work item, as JobCompletion judges it) and its JobTotals. One statement on Postgres, one lock
-	// acquisition on the in-memory store, so the identities of JobTotals (Submitted = Settled + Pending, Settled = sum(ByStatus)) hold whatever
+	// acquisition on the in-memory store, so the identities of JobTotals (Submitted = Settled + Cancelled + Pending, Settled = sum(ByStatus)) hold whatever
 	// the drainer settles meanwhile; it is never assembled from two reads. SCOPED TO ITS OWNER exactly like GetJob: known=false covers both "no
 	// such job" and "not yours".
 	JobStatusSnapshot(ctx context.Context, jobID, ownerUserID string) (snap JobSnapshot, known bool, err error)
 
 	// ListJobResults returns the input rows of a job that have an outcome — rows whose work item is
-	// settled|dead, plus malformed rows — joined to their verdicts, ORDERED BY ORDINAL and
+	// settled|dead, plus malformed rows — joined to their verdicts, plus (0020) the rows whose work item is
+	// cancelled, which have NO verdict (WorkItemResult.Cancelled) — ORDERED BY ORDINAL and
 	// cursor-paginated (§7.1). cursor is ParseResultsCursor's input ("" => from the start; ErrBadCursor
 	// for anything this store did not issue); nextCursor is the cursor of the LAST row RETURNED
 	// (FormatResultsCursor of its ordinal), and "" when the list is exhausted. The cursor is never derived
@@ -857,6 +890,21 @@ type Store interface {
 	// join back to jobs — a cross-tenant call yields ZERO ROWS, never a partial page. This is the path that
 	// leaked full verification results (PII) under D1.
 	ListJobResults(ctx context.Context, jobID, ownerUserID, cursor string, limit int) (results []WorkItemResult, nextCursor string, err error)
+
+	// CancelJob cancels a bulk job on behalf of its owner (0020, POST /v1/jobs/{id}/cancel), in ONE transaction, SCOPED TO ITS OWNER exactly like GetJob
+	// (known=false covers both "no such job" and "not yours"; the handler answers both with the same 404). It is IDEMPOTENT: a repeat never errors.
+	//
+	//   - the job is already cancelled -> vocab.CancelAlreadyCancelled; nothing changes (the sweep below is repeated, a no-op in every reachable state);
+	//   - every row of the job is already final (NOT EXISTS a non-terminal work item) -> vocab.CancelAlreadyComplete; NOTHING is written, the job is
+	//     not marked cancelled;
+	//   - otherwise -> vocab.CancelCancelled: jobs.cancelled_at is set and every work item of the job that is ready or waiting_retry (not yet claimed:
+	//     not leased, not being probed) becomes `cancelled` (terminal, free: no verdict, no LOG row, plaintext purged, lease cleared). Items already
+	//     leased or in flight are NOT touched: they finish and settle as they always did (the drainer's gate, ReleaseCancelledWorkItem, stops a
+	//     leased item whose probe has not begun).
+	//
+	// The job row is locked exclusively for the transaction; every transition that could return an item to the queue (a requeue, a lease reclaim)
+	// reads cancelled_at under a share lock on the same row, so none can slip past a cancel.
+	CancelJob(ctx context.Context, jobID, ownerUserID string) (outcome vocab.CancelOutcome, known bool, err error)
 
 	// ── Phase 5 (§7.5 / PN-13) — per-caller front-door auth ──
 
@@ -1021,6 +1069,12 @@ func (StubStore) RecordJob(context.Context, JobRow, []JobRowEntry, []Verificatio
 }
 func (StubStore) DequeueReady(context.Context, string, int, time.Time) ([]WorkItemRow, error) {
 	return nil, ErrNotWired
+}
+func (StubStore) ReleaseCancelledWorkItem(context.Context, string, string) (bool, error) {
+	return false, ErrNotWired
+}
+func (StubStore) CancelJob(context.Context, string, string) (vocab.CancelOutcome, bool, error) {
+	return "", false, ErrNotWired
 }
 func (StubStore) SettleWorkItem(context.Context, string, string, string, VerificationRow, *RawRow, WorkItemAttemptRow, *ExternalCallRow) error {
 	return ErrNotWired

@@ -11,7 +11,7 @@ checked against the code on 2026-11-13.
 |---|---|---|
 | **a developer / maintainer** | [`architecture.md`](architecture.md) → [`install-and-deploy.md`](install-and-deploy.md) | what it is and how it is built; then how to run, test and review it |
 | **an operator** | [`operator-runbook.md`](operator-runbook.md) → [`go-live-checklist.md`](go-live-checklist.md) | pulling kill-switches, reading alerts, maintenance, rollback; then the status-marked path to live |
-| **a caller / integrator** | [`api-contract.md`](api-contract.md) | the six routes, auth, errors — and Appendix A, what each verdict field means |
+| **a caller / integrator** | [`api-contract.md`](api-contract.md) | the served routes (verify, bulk, job status / results / cancel, describe, health), auth, errors — and Appendix A, what each verdict field means |
 | **reviewing the security model** | [`security-posture.md`](security-posture.md) | what protects what, and the honest list of what is not built |
 | **deciding what to do next** | [`future-work.md`](future-work.md) → [`open-decisions.md`](open-decisions.md) | everything not done yet; then the rulings of record (zero open) |
 
@@ -32,7 +32,7 @@ checked against the code on 2026-11-13.
 | [`future-work.md`](future-work.md) | The 20 real-world-gated rows, the in-repo build tasks (FW-1…5), the sub-decisions that still need an owner (FW-6…9), and what has closed since. |
 | [`open-decisions.md`](open-decisions.md) | Rulings of record: DR-1…DR-5, the owner-OQ register, the post-arc rulings (ADR-0015…0021). **Zero open items.** |
 | [`test-strategy.md`](test-strategy.md) | The test discipline and the CI shape; rule 7 of the enumeration gate requires every `scripts/check-*.sh` to be named here. |
-| [`adr/`](adr/) | 21 architecture decision records (ADR-0001…0021; next is 0022). Anything that touches a one-way door, or gates a cross-phase decision, is an ADR. Index: [`adr/README.md`](adr/README.md). |
+| [`adr/`](adr/) | 23 architecture decision records (ADR-0001…0023; next is 0024). Anything that touches a one-way door, or gates a cross-phase decision, is an ADR. Index: [`adr/README.md`](adr/README.md). |
 | `truemail-architecture-detailed.svg` | The architecture diagram (a design-time picture; [`architecture.md`](architecture.md) is current). |
 | [`../PROJECT_RULES.md`](../PROJECT_RULES.md) | **The constitution** — five doors, first-class `unknown`, two vocabularies, shadow-mode, the kill-switch ladder. Stays at the repo root. |
 

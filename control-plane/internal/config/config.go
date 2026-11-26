@@ -159,11 +159,11 @@ func (d Dial) String() string {
 // (Illustrative subset — the FULL registry is Docs/config-reference.md, generated from
 // the manifest. Every one here is readable and defaulted-or-explicitly-unset.)
 type Dials struct {
-	CacheTTLSeconds        Dial // P1 OQ-9: expires_at value. UNSET (owner). NON-NULL required at write time.
-	RawBlobRetentionDays   int  // P1 OQ-10: ~90d default.
-	RecommendationSend     int  // P1: 70
-	RecommendationReview   int  // P1: 30
-	SMTPClientDeadlineMS   Dial // P2 §6.5: UNSET; P5 lease TTL must EXCEED this (X-7 coupling).
+	CacheTTLSeconds      Dial // P1 OQ-9: expires_at value. UNSET (owner). NON-NULL required at write time.
+	RawBlobRetentionDays int  // P1 OQ-10: ~90d default.
+	RecommendationSend   int  // P1: 70
+	RecommendationReview int  // P1: 30
+	SMTPClientDeadlineMS Dial // P2 §6.5: UNSET; P5 lease TTL must EXCEED this (X-7 coupling).
 
 	// Phase 3 (§4.5/§5.2) — the audit/warmup DIALs (volumes are dials; existence is locked).
 	// NOTE (Phase-8 dial sweep): the P3 re-audit cadence + N-green recover count are NOT separate
@@ -200,17 +200,17 @@ type Dials struct {
 	// ("anything the manifest calls a dial is a readable config entry, never hardcoded") holds. The
 	// backoff/attempt/age dials carry the spec's §4.2/§4.5 recommended defaults; the submission-
 	// backpressure dials (§7.5) are owner-OQ (UNSET) — they must read UNSET, never a guessed number.
-	QueueBackoffBaseSeconds   int  // §4.2 attempt-0 backoff floor (greylist windows are minutes); 300 (5m)
-	QueueBackoffFactor        int  // §4.2 exponential factor; 2
-	QueueBackoffCapSeconds    int  // §4.2 per-step ceiling; 3600 (60m)
-	QueueBackoffJitterPct     int  // §4.2 ± jitter % (anti thundering-herd); 15
-	QueueRateWaitSeconds      int  // §4.6 SHORT capacity-wait backoff (rate_limited/no-eligible); 30
-	QueueMaxAttempts          int  // §4.5 retry ceiling; 4 (spec 3–5)
-	QueueMaxRetryAgeSeconds   int  // §4.5 total retry-budget-in-time ceiling; 21600 (6h)
-	QueueLeaseMarginSeconds   int  // §5.2/GAP-37 — lease TTL = max-SMTP-deadline + this margin (must be >0 so TTL > deadline); 120 (2m)
-	QueueDrainBatchSize       int  // §6 items leased per drain tick; 10
-	QueueDrainIdlePollSeconds int  // drain loop idle sleep when the queue is empty; 2
-	QueueErrorMaxAttempts     int  // M1-G7: how many times ONE item may fail to compute (policy/decrypt/compute error) before it settles unknown/unknown_error (own); 5, range 1..50
+	QueueBackoffBaseSeconds   int // §4.2 attempt-0 backoff floor (greylist windows are minutes); 300 (5m)
+	QueueBackoffFactor        int // §4.2 exponential factor; 2
+	QueueBackoffCapSeconds    int // §4.2 per-step ceiling; 3600 (60m)
+	QueueBackoffJitterPct     int // §4.2 ± jitter % (anti thundering-herd); 15
+	QueueRateWaitSeconds      int // §4.6 SHORT capacity-wait backoff (rate_limited/no-eligible); 30
+	QueueMaxAttempts          int // §4.5 retry ceiling; 4 (spec 3–5)
+	QueueMaxRetryAgeSeconds   int // §4.5 total retry-budget-in-time ceiling; 21600 (6h)
+	QueueLeaseMarginSeconds   int // §5.2/GAP-37 — lease TTL = max-SMTP-deadline + this margin (must be >0 so TTL > deadline); 120 (2m)
+	QueueDrainBatchSize       int // §6 items leased per drain tick; 10
+	QueueDrainIdlePollSeconds int // drain loop idle sleep when the queue is empty; 2
+	QueueErrorMaxAttempts     int // M1-G7: how many times ONE item may fail to compute (policy/decrypt/compute error) before it settles unknown/unknown_error (own); 5, range 1..50
 	// §7.5 submission backpressure — owner OQ (manifest §8.2: "UNSET"). A Dial so it reads UNSET,
 	// never a guessed number; when UNSET the endpoint uses a safe built-in hard cap (documented) but
 	// the *tuned* value is deliberately the owner's, not invented here. This is the ONE backpressure
@@ -234,13 +234,13 @@ type Dials struct {
 	// as a settable-but-ignored footgun (the rate_ceiling-class finding): the runtime never read it,
 	// so it stayed here only to mislead. The cap is per-policy by design (different policies may cap
 	// differently), so the policy key is the single correct home.
-	ExternalDailyCap          Dial // §5.2 cost-units/day; UNSET (owner-OQ) — 0/unset => not enforced
-	ExternalMonthlyCap        Dial // §5.2 cost-units/month; UNSET
-	ExternalPerJobCap         Dial // §5.2/§4.4 cost-units per bulk job (bounds a pathological list); UNSET
-	ExternalRateCeiling       Dial // §5.2 max vendor calls/min; UNSET
-	ExternalErrorRatePct      int  // §5.3 cond-2 error-rate trip threshold %; 0 => error-rate condition disabled
-	ExternalErrorMinSamples   int  // §5.3/GAP-27 min calls in the window before error-rate can trip; 20
-	ExternalBreakerCooldownSeconds int // §5.3 breaker open-duration before a half-open probe; 300 (5m)
+	ExternalDailyCap               Dial // §5.2 cost-units/day; UNSET (owner-OQ) — 0/unset => not enforced
+	ExternalMonthlyCap             Dial // §5.2 cost-units/month; UNSET
+	ExternalPerJobCap              Dial // §5.2/§4.4 cost-units per bulk job (bounds a pathological list); UNSET
+	ExternalRateCeiling            Dial // §5.2 max vendor calls/min; UNSET
+	ExternalErrorRatePct           int  // §5.3 cond-2 error-rate trip threshold %; 0 => error-rate condition disabled
+	ExternalErrorMinSamples        int  // §5.3/GAP-27 min calls in the window before error-rate can trip; 20
+	ExternalBreakerCooldownSeconds int  // §5.3 breaker open-duration before a half-open probe; 300 (5m)
 
 	// ZeroBounce vendor dials (Docs/vendor-zerobounce.md). The vendor ships DISABLED: these only matter once
 	// the kill-switch rung, the DPA flag and the vendor key are all affirmative.
@@ -267,16 +267,16 @@ type Dials struct {
 	// touches (gate + calibrated read) default OFF (FlywheelGateEnabled/CalibrationEnabled false) so a
 	// fresh P7 system reads the P1 baseline + never gates until an owner opts in — the DR-2 fresh-system
 	// invariant expressed as config, mirroring the P6 DPA/kill-switch "enabling is hard".
-	HistoricalBounceTTLDays  int // §4.6/OQ-P7-2 TTL window on a confirmed mailbox_not_found (6–12mo); 270 (9mo)
-	HistoricalBounceMinN     int // §4.6/F-17/PN-11 ≥N independent invalid-signal outcomes before the gate fires; 2
-	HistoricalBouncePenalty  int // §4.6 the post-TTL confidence penalty (a strong nudge, recoverable); 30
-	RecalMinBucketSamples    int // §6.2/OQ-P7-3 sample-size gate; 500 (build-plan upper ~200–500)
-	RecalMaxStep             int // §6.3 bounded step per cycle (points); 10
-	RecalUpStepPct           int // §6.3 hysteresis: UP moves scaled to this % of max_step (down-fast/up-slow); 50
-	RecalBrakeWindowCycles   int // §6.4 rolling window (>1 catches STAGGERED drift — the P4 lesson a); 3
-	RecalBrakeBucketPct      int // §6.4 fraction of touched buckets at max-step across the window → hold; 50 (must be 1..99)
-	RecalBrakeMinBuckets     int // §6.4 denominator floor before the brake may trip (systemic-layer GAP-27); 20
-	RecalCadenceSeconds      int // §5/OQ-P7-7 recalibration cadence (batch, not per-outcome); 86400 (daily)
+	HistoricalBounceTTLDays int // §4.6/OQ-P7-2 TTL window on a confirmed mailbox_not_found (6–12mo); 270 (9mo)
+	HistoricalBounceMinN    int // §4.6/F-17/PN-11 ≥N independent invalid-signal outcomes before the gate fires; 2
+	HistoricalBouncePenalty int // §4.6 the post-TTL confidence penalty (a strong nudge, recoverable); 30
+	RecalMinBucketSamples   int // §6.2/OQ-P7-3 sample-size gate; 500 (build-plan upper ~200–500)
+	RecalMaxStep            int // §6.3 bounded step per cycle (points); 10
+	RecalUpStepPct          int // §6.3 hysteresis: UP moves scaled to this % of max_step (down-fast/up-slow); 50
+	RecalBrakeWindowCycles  int // §6.4 rolling window (>1 catches STAGGERED drift — the P4 lesson a); 3
+	RecalBrakeBucketPct     int // §6.4 fraction of touched buckets at max-step across the window → hold; 50 (must be 1..99)
+	RecalBrakeMinBuckets    int // §6.4 denominator floor before the brake may trip (systemic-layer GAP-27); 20
+	RecalCadenceSeconds     int // §5/OQ-P7-7 recalibration cadence (batch, not per-outcome); 86400 (daily)
 
 	// ADR-0017 — verification_raw partition maintenance. The raw sidecar is RANGE-partitioned by month and
 	// a row dated in an uncovered month is rejected (SQLSTATE 23514); these two dials are what keep that
@@ -352,6 +352,32 @@ type Config struct {
 // code-level guard that makes accidental pre-DPA egress hard; buildExternal also requires the key.
 func (c Config) ExternalFallbackEnabled() bool {
 	return c.KillSwitch.Fallback == FallbackEnabled && c.ExternalDPAConfirmed
+}
+
+// VendorGate derives, from this configuration and the environment, EVERY switch the external-fallback stage requires before a vendor answer can happen
+// (external.Gate; owner ruling C3, ADR-0023). It is the ONE derivation: buildExternal wires the stage from it and GET /v1/describe publishes
+// Gate.Reachable() from it, so the two cannot read the same dials differently.
+//
+// getenv is the environment lookup (os.Getenv in production; the vendor key is read through it, from the variable the key dial NAMES, and only its
+// presence is kept: the value is never stored in the Gate and never leaves this function). A nil getenv means an empty environment. policyNamesVendor and
+// policyOptsIn are what the policy in force says (policy.Definition.ExternalGateFacts). It does no I/O beyond getenv, so it is cheap enough to evaluate on
+// every describe request.
+func (c Config) VendorGate(getenv func(string) string, policyNamesVendor, policyOptsIn bool) external.Gate {
+	keyPresent := false
+	if getenv != nil {
+		keyPresent = strings.TrimSpace(getenv(c.ExternalZeroBounceKeyEnvName())) != ""
+	}
+	return external.Gate{
+		FallbackRungOn: c.KillSwitch.Fallback == FallbackEnabled,
+		DPAConfirmed:   c.ExternalDPAConfirmed,
+		PolicyBlock:    policyNamesVendor,
+		VendorKey:      keyPresent,
+		AdapterConfig: external.CheckZeroBounceConfig(external.ZeroBounceConfig{
+			BaseURL: c.ExternalZeroBounceBase(), Timeout: c.ExternalZeroBounceTimeout(), AllowLoopbackHTTP: c.ExternalAllowsLoopbackHTTP(),
+		}) == nil,
+		PolicyOptsIn:     policyOptsIn,
+		SpendCapPositive: external.SpendCapAllowsCalls(c.Dials.ExternalDailySpendCap),
+	}
 }
 
 // SMTPClientDeadline returns the brain-side SMTP client deadline (§6.5), or 0 when the dial is
@@ -490,6 +516,7 @@ func (c Config) validateZeroBounce() error {
 func (c Config) HistoricalBounceTTL() time.Duration {
 	return time.Duration(c.Dials.HistoricalBounceTTLDays) * 24 * time.Hour
 }
+
 // RawPartitionMaintainInterval is the ADR-0017 maintenance-loop cadence as a duration.
 func (c Config) RawPartitionMaintainInterval() time.Duration {
 	return time.Duration(c.Dials.RawPartitionMaintainIntervalSeconds) * time.Second
@@ -633,17 +660,17 @@ func Defaults() Config {
 			RateSaturationCount: 50, // §8.2 sustained rate_limited degrades in the window
 			// Phase-5 queue dials (§4.2/§4.5/§7.5). Backoff/attempt/age carry the spec's recommended
 			// defaults; the §7.5 submission-backpressure dials are owner-OQ → UNSET (never guessed).
-			QueueBackoffBaseSeconds:   300,   // §4.2 5m attempt-0 floor (greylist windows are minutes)
-			QueueBackoffFactor:        2,     // §4.2 ×2 exponential
-			QueueBackoffCapSeconds:    3600,  // §4.2 60m per-step ceiling
-			QueueBackoffJitterPct:     15,    // §4.2 ±15% jitter (anti thundering-herd)
-			QueueRateWaitSeconds:      30,    // §4.6 short capacity-wait backoff
-			QueueMaxAttempts:          4,     // §4.5 retry ceiling (spec 3–5)
-			QueueMaxRetryAgeSeconds:   21600, // §4.5 6h total retry-budget-in-time
-			QueueLeaseMarginSeconds:   120,   // §5.2/GAP-37 lease TTL = maxSMTPdeadline + 2m (>0 so TTL > deadline)
-			QueueDrainBatchSize:       10,    // §6 items per drain tick
-			QueueDrainIdlePollSeconds: 2,     // idle sleep when the queue is empty
-			QueueErrorMaxAttempts:     5,     // M1-G7: five failed tries (policy/decrypt/compute error) and the item settles unknown_error instead of requeueing forever
+			QueueBackoffBaseSeconds:   300,              // §4.2 5m attempt-0 floor (greylist windows are minutes)
+			QueueBackoffFactor:        2,                // §4.2 ×2 exponential
+			QueueBackoffCapSeconds:    3600,             // §4.2 60m per-step ceiling
+			QueueBackoffJitterPct:     15,               // §4.2 ±15% jitter (anti thundering-herd)
+			QueueRateWaitSeconds:      30,               // §4.6 short capacity-wait backoff
+			QueueMaxAttempts:          4,                // §4.5 retry ceiling (spec 3–5)
+			QueueMaxRetryAgeSeconds:   21600,            // §4.5 6h total retry-budget-in-time
+			QueueLeaseMarginSeconds:   120,              // §5.2/GAP-37 lease TTL = maxSMTPdeadline + 2m (>0 so TTL > deadline)
+			QueueDrainBatchSize:       10,               // §6 items per drain tick
+			QueueDrainIdlePollSeconds: 2,                // idle sleep when the queue is empty
+			QueueErrorMaxAttempts:     5,                // M1-G7: five failed tries (policy/decrypt/compute error) and the item settles unknown_error instead of requeueing forever
 			QueueBulkMaxAddresses:     Dial{Set: false}, // §7.5 owner OQ — UNSET (safe hard cap applies)
 			// Phase-6 external-fallback dials (§5.2/§5.3). The spend ceilings are owner-OQ → UNSET
 			// (start conservative, raise from observed volume — never loosen blind). The breaker
@@ -663,15 +690,15 @@ func Defaults() Config {
 			ExternalZeroBounceTimeoutMS: 8000,
 			// Phase-7 flywheel dials (§4.6/§5/§6). Feedback-loop guards carry the spec's conservative
 			// defaults; the historical-bounce gate + recalibration cadence are owner/P7-time DIALs.
-			HistoricalBounceTTLDays: 270, // §4.6/OQ-P7-2 9-month TTL (within the 6–12mo band)
-			HistoricalBounceMinN:    2,   // §4.6/F-17/PN-11 ≥2 independent — one forged outcome can't blacklist
-			HistoricalBouncePenalty: 30,  // §4.6 post-TTL confidence penalty (recoverable)
-			RecalMinBucketSamples:   500, // §6.2/OQ-P7-3 start at the build-plan upper bound
-			RecalMaxStep:            10,  // §6.3 ≤10 points/cycle
-			RecalUpStepPct:          50,  // §6.3 up moves at half rate (down-fast/up-slow hysteresis)
-			RecalBrakeWindowCycles:  3,   // §6.4 rolling 3-cycle window (>1 → catches staggered drift)
-			RecalBrakeBucketPct:     50,  // §6.4 ≥50% of touched buckets at max-step across the window → hold
-			RecalBrakeMinBuckets:    20,  // §6.4 denominator floor (systemic-layer GAP-27)
+			HistoricalBounceTTLDays: 270,   // §4.6/OQ-P7-2 9-month TTL (within the 6–12mo band)
+			HistoricalBounceMinN:    2,     // §4.6/F-17/PN-11 ≥2 independent — one forged outcome can't blacklist
+			HistoricalBouncePenalty: 30,    // §4.6 post-TTL confidence penalty (recoverable)
+			RecalMinBucketSamples:   500,   // §6.2/OQ-P7-3 start at the build-plan upper bound
+			RecalMaxStep:            10,    // §6.3 ≤10 points/cycle
+			RecalUpStepPct:          50,    // §6.3 up moves at half rate (down-fast/up-slow hysteresis)
+			RecalBrakeWindowCycles:  3,     // §6.4 rolling 3-cycle window (>1 → catches staggered drift)
+			RecalBrakeBucketPct:     50,    // §6.4 ≥50% of touched buckets at max-step across the window → hold
+			RecalBrakeMinBuckets:    20,    // §6.4 denominator floor (systemic-layer GAP-27)
 			RecalCadenceSeconds:     86400, // §5/OQ-P7-7 daily rollup (batch, not per-outcome)
 
 			RawPartitionMonthsAhead:             3,     // ADR-0017: three months of headroom; a failing loop has ~3 months of warning in its logs before any write fails

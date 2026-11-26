@@ -79,7 +79,9 @@ func (o *Orchestrator) runExternal(ctx context.Context, addr string, cheap polic
 	// A policy without the block, or one whose route_when omits this class, never escalates it — the
 	// mechanical opt-out lever (§7.5) and the per-policy cost dial (§3.2).
 	pe := def.External
-	if pe == nil || !pe.Enabled || !external.RouteWhenAllows(pe.RouteWhen, class) {
+	// external.PolicyOptsIn is the policy half of the SAME predicate GET /v1/describe publishes as vendor_fallback.reachable (external/gate.go): the
+	// block is enabled and routes at least one class. RouteWhenAllows is then the per-class question the field does not ask.
+	if pe == nil || !external.PolicyOptsIn(pe.Enabled, pe.RouteWhen) || !external.RouteWhenAllows(pe.RouteWhen, class) {
 		return externalStageOutcome{}
 	}
 

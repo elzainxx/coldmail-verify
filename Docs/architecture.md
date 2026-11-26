@@ -77,8 +77,10 @@ nothing but itself. The naming ("brain"/"box" in the design docs) is fixed by
 `POST /v1/verify/bulk` takes the same path asynchronously through the durable queue (§5). Each input row keeps its ordinal and an
 optional caller `item_id`, identical addresses inside one job are checked once, and nothing is deduplicated across jobs or tenants
 ([`bulk-item-identity.md`](bulk-item-identity.md)). The
-control-plane serves exactly six routes — `POST /v1/verify`, `POST /v1/verify/bulk`, `GET /v1/jobs/{id}`,
-`GET /v1/jobs/{id}/results`, `GET /healthz`, `GET /readyz` — and [`api-contract.md`](api-contract.md) is
+control-plane serves exactly eight routes — `POST /v1/verify`, `POST /v1/verify/bulk`, `GET /v1/jobs/{id}`,
+`GET /v1/jobs/{id}/results`, `POST /v1/jobs/{id}/cancel` (a job's not-yet-claimed rows become `cancelled`, free and
+verdict-less; rows in flight finish and settle: [`api-contract.md`](api-contract.md) "Cancelling a job"), `GET /v1/describe`,
+`GET /healthz`, `GET /readyz` — and [`api-contract.md`](api-contract.md) is
 checked against that set by `TestRoutes_*` on every push.
 
 **The verdict contract** (frozen, additive-only — Doors 1 and 4): `status ∈ {valid, invalid, risky,

@@ -188,30 +188,33 @@ SELECT ordinal, COALESCE(item_id, '') FROM verify.job_rows WHERE job_id = $1 AND
 // nowhere, and Submitted = Settled + Pending and Settled = sum(by status) hold by construction. The CTE r (the job's rows with their verdict
 // status) is referenced more than once, so Postgres materialises it: the rows are read once.
 //
-// A row is SETTLED exactly when the results listing would serve it (job_rows rows that are malformed, or whose work item is settled|dead and carries
-// its verdict): that is what makes the totals equal the listing's rows row by row. The owner predicate is `owner_user_id = $2` on the job, as in
-// every other read; a job that is not the caller's yields no row at all.
+// A row is SETTLED exactly when the results listing would serve it WITH A VERDICT (job_rows rows that are malformed, or whose work item is settled|dead
+// and carries its verdict), and CANCELLED when its work item is `cancelled` (0020: the listing serves it with no verdict): that is what makes the totals
+// equal the listing's rows row by row, and the two are disjoint by construction (a work item has one status). The owner predicate is
+// `owner_user_id = $2` on the job, as in every other read; a job that is not the caller's yields no row at all.
 const statusSnapshotSQL = `
 WITH j AS (
   SELECT id::text AS id, policy_key, policy_version, status, total_count, settled_count, submitted_at,
          COALESCE(completed_at, 'epoch'::timestamptz) AS completed_at, COALESCE(caller_ref, '') AS caller_ref,
-         COALESCE(owner_user_id::text, '') AS owner
+         COALESCE(owner_user_id::text, '') AS owner, COALESCE(cancelled_at, 'epoch'::timestamptz) AS cancelled_at
   FROM verify.jobs WHERE id = $1 AND owner_user_id = $2
 ), r AS (
   SELECT x.malformed, x.duplicate_of_ordinal,
          (x.malformed OR COALESCE(w.status IN ('settled','dead') AND w.verification_id IS NOT NULL, false)) AS settled,
+         COALESCE(w.status = 'cancelled', false) AS cancelled,
          v.status AS vstatus
   FROM verify.job_rows x
   LEFT JOIN verify.work_items w ON w.id = x.work_item_id
   LEFT JOIN verify.verifications v ON v.id = COALESCE(w.verification_id, x.verification_id)
   WHERE x.job_id = $1 AND EXISTS (SELECT 1 FROM j)
 )
-SELECT j.id, j.policy_key, j.policy_version, j.status, j.total_count, j.settled_count, j.submitted_at, j.completed_at, j.caller_ref, j.owner,
-       NOT EXISTS (SELECT 1 FROM verify.work_items WHERE job_id = $1 AND status NOT IN ('settled','dead')) AS complete,
+SELECT j.id, j.policy_key, j.policy_version, j.status, j.total_count, j.settled_count, j.submitted_at, j.completed_at, j.caller_ref, j.owner, j.cancelled_at,
+       NOT EXISTS (SELECT 1 FROM verify.work_items WHERE job_id = $1 AND status NOT IN ('settled','dead','cancelled')) AS complete,
        (SELECT count(*) FROM r)::int,
        (SELECT count(*) FROM r WHERE settled)::int,
        (SELECT count(*) FROM r WHERE duplicate_of_ordinal IS NOT NULL)::int,
        (SELECT count(*) FROM r WHERE malformed)::int,
+       (SELECT count(*) FROM r WHERE cancelled)::int,
        (SELECT count(*) FROM r WHERE settled AND vstatus = $3)::int,
        (SELECT count(*) FROM r WHERE settled AND vstatus = $4)::int,
        (SELECT count(*) FROM r WHERE settled AND vstatus = $5)::int,
@@ -224,14 +227,14 @@ var statusOrder = [4]vocab.Status{vocab.StatusValid, vocab.StatusInvalid, vocab.
 // JobStatusSnapshot: see Store.JobStatusSnapshot.
 func (p *PG) JobStatusSnapshot(ctx context.Context, jobID, ownerUserID string) (JobSnapshot, bool, error) {
 	var s JobSnapshot
-	var completed time.Time
+	var completed, cancelled time.Time
 	var byStatus [4]int
 	err := p.pool.QueryRow(ctx, statusSnapshotSQL, jobID, nullStr(ownerUserID),
 		string(statusOrder[0]), string(statusOrder[1]), string(statusOrder[2]), string(statusOrder[3])).Scan(
 		&s.Job.ID, &s.Job.PolicyKey, &s.Job.PolicyVersion, &s.Job.Status, &s.Job.TotalCount, &s.Job.SettledCount, &s.Job.SubmittedAt,
-		&completed, &s.Job.CallerRef, &s.Job.OwnerUserID,
+		&completed, &s.Job.CallerRef, &s.Job.OwnerUserID, &cancelled,
 		&s.Complete,
-		&s.Totals.Submitted, &s.Totals.Settled, &s.Totals.Duplicates, &s.Totals.Malformed,
+		&s.Totals.Submitted, &s.Totals.Settled, &s.Totals.Duplicates, &s.Totals.Malformed, &s.Totals.Cancelled,
 		&byStatus[0], &byStatus[1], &byStatus[2], &byStatus[3])
 	if errors.Is(err, pgx.ErrNoRows) {
 		return JobSnapshot{}, false, nil // no such job, or not yours: indistinguishable by design
@@ -242,7 +245,10 @@ func (p *PG) JobStatusSnapshot(ctx context.Context, jobID, ownerUserID string) (
 	if completed.Unix() > 0 {
 		s.Job.CompletedAt = completed
 	}
-	s.Totals.Pending = s.Totals.Submitted - s.Totals.Settled
+	if cancelled.Unix() > 0 {
+		s.Job.CancelledAt = cancelled
+	}
+	s.Totals.Pending = s.Totals.Submitted - s.Totals.Settled - s.Totals.Cancelled
 	s.Totals.ByStatus = make(map[string]int, len(statusOrder))
 	for i, st := range statusOrder {
 		s.Totals.ByStatus[string(st)] = byStatus[i]

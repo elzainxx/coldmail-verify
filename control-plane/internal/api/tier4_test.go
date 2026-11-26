@@ -129,6 +129,10 @@ func (c *countingJobs) ListJobResults(ctx context.Context, j, o, cur string, lim
 	c.bump()
 	return c.Store.ListJobResults(ctx, j, o, cur, lim)
 }
+func (c *countingJobs) CancelJob(ctx context.Context, j, o string) (vocab.CancelOutcome, bool, error) {
+	c.bump()
+	return c.Store.CancelJob(ctx, j, o)
+}
 
 // walkResults reads a job's whole listing through HTTP in pages of `limit`, following next_cursor.
 func walkResults(t *testing.T, srv *Server, bearer, jobID string, limit int) []map[string]any {
@@ -165,7 +169,8 @@ func walkResults(t *testing.T, srv *Server, bearer, jobID string, limit int) []m
 
 // A job id that is not a UUID is a 400 with the standard envelope on EVERY route that takes a job id, and the store is never asked. A valid but unknown
 // UUID is still the 404 not_found of tenancy, and a known one works. (Routes with a job id: GET /v1/jobs/{id} and GET /v1/jobs/{id}/results; there
-// is no other, which the route table check at the end re-derives rather than assumes.)
+// is no other, which the route table check at the end re-derives rather than assumes.) Since 0020 the third is POST /v1/jobs/{id}/cancel, and it is held to
+// the same rule: it is the one route that WRITES, so a malformed id reaching the database is the worst place for it to show.
 func TestJobRoutes_ANonUUIDJobIDIs400WithTheEnvelope_AndNeverReachesTheStore(t *testing.T) {
 	var counter *countingJobs
 	srv, _, cipher, st := idsServer(t, func(s store.Store) store.Store { counter = &countingJobs{Store: s}; return counter })
@@ -173,8 +178,13 @@ func TestJobRoutes_ANonUUIDJobIDIs400WithTheEnvelope_AndNeverReachesTheStore(t *
 	jobID := acc["job_id"].(string)
 	drainAll(t, st, cipher, &statusByAddrComputer{pgSettleComputer: pgSettleComputer{now: idsNow}})
 
-	routes := map[string]string{"status": "/v1/jobs/%s", "results": "/v1/jobs/%s/results"}
-	// Every route of the table that has an {id} wildcard is one of the two above.
+	type jobRoute struct{ method, pattern string }
+	routes := map[string]jobRoute{
+		"status":  {http.MethodGet, "/v1/jobs/%s"},
+		"results": {http.MethodGet, "/v1/jobs/%s/results"},
+		"cancel":  {http.MethodPost, "/v1/jobs/%s/cancel"},
+	}
+	// Every route of the table that has an {id} wildcard is one of the three above.
 	have := 0
 	for _, rt := range srv.Routes() {
 		if strings.Contains(rt.Path(), "{id}") {
@@ -194,11 +204,12 @@ func TestJobRoutes_ANonUUIDJobIDIs400WithTheEnvelope_AndNeverReachesTheStore(t *
 		"019fd000-0000-7000-8000-00000000000%20", // an encoded space
 		"1%27%20OR%20%271%27=%271",               // SQL-shaped
 	}
-	for name, pat := range routes {
+	for name, rt := range routes {
+		pat := rt.pattern
 		for _, id := range bad {
 			t.Run(name+" "+id, func(t *testing.T) {
 				before := counter.n()
-				rec := getAs(t, srv, "bulk-key", fmt.Sprintf(pat, id))
+				rec := doAs(t, srv, rt.method, "bulk-key", fmt.Sprintf(pat, id))
 				env := requireEnvelope(t, rec, codeValidationFailed, http.StatusBadRequest)
 				details, _ := env["details"].([]any)
 				if len(details) != 1 || details[0].(map[string]any)["field"] != "id" || details[0].(map[string]any)["issue"] != issueMalformed {
@@ -211,24 +222,26 @@ func TestJobRoutes_ANonUUIDJobIDIs400WithTheEnvelope_AndNeverReachesTheStore(t *
 		}
 		// A bad id is a 400 only for an authenticated caller: a stranger learns the shape rule from nothing.
 		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf(pat, "job-1"), nil))
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(rt.method, fmt.Sprintf(pat, "job-1"), nil))
 		requireEnvelope(t, rec, codeUnauthenticated, http.StatusUnauthorized)
 	}
 
-	// CONTROLS, on each route: a valid but unknown UUID is a 404 not_found (and DOES reach the store), a known id answers 200.
-	for name, pat := range routes {
+	// CONTROLS, on each route: a valid but unknown UUID is a 404 not_found (and DOES reach the store), a known id answers 200 (the cancel of a job that
+	// had already finished is a 200 no-op).
+	for name, rt := range routes {
+		pat := rt.pattern
 		t.Run("control "+name, func(t *testing.T) {
 			before := counter.n()
-			rec := getAs(t, srv, "bulk-key", fmt.Sprintf(pat, "019fd000-0000-7000-8000-0000000000ff"))
+			rec := doAs(t, srv, rt.method, "bulk-key", fmt.Sprintf(pat, "019fd000-0000-7000-8000-0000000000ff"))
 			requireEnvelope(t, rec, codeNotFound, http.StatusNotFound)
 			if counter.n() == before {
 				t.Error("control: a well-formed unknown id must be looked up (that is what makes it a 404 and not a 400)")
 			}
-			if rec := getAs(t, srv, "bulk-key", fmt.Sprintf(pat, jobID)); rec.Code != http.StatusOK {
+			if rec := doAs(t, srv, rt.method, "bulk-key", fmt.Sprintf(pat, jobID)); rec.Code != http.StatusOK {
 				t.Errorf("control: the known job id must work, got %d %s", rec.Code, rec.Body.String())
 			}
 			// Another tenant's real job id is the same 404 as an unknown one.
-			requireEnvelope(t, getAs(t, srv, "bulk-key-b", fmt.Sprintf(pat, jobID)), codeNotFound, http.StatusNotFound)
+			requireEnvelope(t, doAs(t, srv, rt.method, "bulk-key-b", fmt.Sprintf(pat, jobID)), codeNotFound, http.StatusNotFound)
 		})
 	}
 }
@@ -756,6 +769,10 @@ func describeVsCode(d map[string]any) []string {
 		"job_status":          strs(len(jb), func(i int) string { return string(jb[i]) }),
 		"submit_status":       {vocab.SubmitAccepted},
 		"detail_issue":        {issueRequired, issueMalformed, issueOutOfRange, issueNotFound, issueConflict, issueDuplicate},
+		// 0020 (ADR-0023): the words of a result with no verdict (its job was cancelled before the check began) and of the cancel route's answer.
+		"non_verdict_status": vocab.NonVerdictStatuses(),
+		"non_verdict_reason": vocab.NonVerdictReasons(),
+		"cancel_outcome":     {string(vocab.CancelCancelled), string(vocab.CancelAlreadyCancelled), string(vocab.CancelAlreadyComplete)},
 	}
 	vocabs, _ := d["vocabularies"].(map[string]any)
 	for name, want := range truth {
@@ -823,6 +840,17 @@ func TestDescribe_VocabulariesAndErrorCodesEqualTheCodesOwn(t *testing.T) {
 	pin("failure_origin", "own", "remote", "undetermined")
 	pin("job_status", "submitted", "running", "complete", "complete_with_unknowns")
 	pin("submit_status", "accepted")
+	// 0020: the non-verdict words are pinned beside the derivation too, and they are NOT in the verdict vocabularies (a verdict is never cancelled).
+	pin("non_verdict_status", "cancelled")
+	pin("non_verdict_reason", "cancelled_by_caller")
+	pin("cancel_outcome", "cancelled", "already_cancelled", "already_complete")
+	for _, name := range []string{"status", "reason"} {
+		for _, v := range d["vocabularies"].(map[string]any)[name].(map[string]any)["values"].([]any) {
+			if v == "cancelled" || v == "cancelled_by_caller" {
+				t.Errorf("the verdict vocabulary %s holds %v: a verdict is never cancelled, and the LOG's CHECK mirrors this list", name, v)
+			}
+		}
+	}
 
 	// PAIRED CONTROLS. (1) The comparison is red on a doctored body, for each kind of difference.
 	doctor := func(f func(d map[string]any)) []string {
@@ -837,7 +865,8 @@ func TestDescribe_VocabulariesAndErrorCodesEqualTheCodesOwn(t *testing.T) {
 			e["values"] = vals[:len(vals)-1]
 		}
 	}
-	for _, name := range []string{"status", "reason", "recommendation", "failure_origin", "smtp_skipped_reason", "job_status", "submit_status", "detail_issue"} {
+	for _, name := range []string{"status", "reason", "recommendation", "failure_origin", "smtp_skipped_reason", "job_status", "submit_status", "detail_issue",
+		"non_verdict_status", "non_verdict_reason", "cancel_outcome"} {
 		if p := doctor(dropValue(name)); len(p) == 0 {
 			t.Errorf("control: a value removed from %s was not reported", name)
 		}

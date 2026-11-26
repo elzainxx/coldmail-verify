@@ -79,14 +79,14 @@ const (
 type TripReason string
 
 const (
-	TripNone         TripReason = ""
-	TripBudgetDay    TripReason = "budget_daily_cap"
-	TripBudgetMonth  TripReason = "budget_monthly_cap"
-	TripBudgetJob    TripReason = "budget_per_job_cap"
-	TripErrorRate    TripReason = "vendor_error_rate"
-	TripVendorDown   TripReason = "vendor_down"
-	TripRateCeiling  TripReason = "rate_ceiling"
-	TripVendorCap    TripReason = "vendor_daily_spend_cap" // the hard per-vendor cap (0 = no calls)
+	TripNone        TripReason = ""
+	TripBudgetDay   TripReason = "budget_daily_cap"
+	TripBudgetMonth TripReason = "budget_monthly_cap"
+	TripBudgetJob   TripReason = "budget_per_job_cap"
+	TripErrorRate   TripReason = "vendor_error_rate"
+	TripVendorDown  TripReason = "vendor_down"
+	TripRateCeiling TripReason = "rate_ceiling"
+	TripVendorCap   TripReason = "vendor_daily_spend_cap" // the hard per-vendor cap (0 = no calls)
 )
 
 // Decision is the breaker's answer to "may I call the vendor now?" (§5.3). Allow=false => the layer
@@ -108,7 +108,8 @@ type Decision struct {
 func Decide(b Budget, p BreakerParams, f SpendFacts, now time.Time) Decision {
 	// The hard per-vendor daily cap comes first: it is the one ceiling where 0 means "no spend at all",
 	// and a closed door needs no further reading of the facts.
-	if b.VendorDailyCapEnforced && f.SpentDay >= b.VendorDailyCap {
+	// SpendCapAllowsCalls is the SAME predicate Gate.SpendCapPositive (gate.go) is built from, so "a cap of 0 sends nothing" has one definition.
+	if b.VendorDailyCapEnforced && (!SpendCapAllowsCalls(b.VendorDailyCap) || f.SpentDay >= b.VendorDailyCap) {
 		return Decision{Allow: false, State: Open, Reason: TripVendorCap}
 	}
 	// Condition 1 — budget exhaustion (§5.3.1). Any window cap reached => open until the window rolls.

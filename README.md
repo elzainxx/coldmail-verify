@@ -96,7 +96,7 @@ TM_DATABASE_URL='postgres://postgres:dev@localhost:5432/cptest' TM_PEPPER='<32-b
   go run ./cmd/control-plane
 ```
 
-The runner applies all 18 (`0001`–`0018`) exactly once each and records them; running it again changes nothing, and it refuses a changed file, a database ahead of the checkout or a hole in the history (see `control-plane/migrations/README.md` "The runner and the tracker"; a plain `psql` loop is valid only on an empty database). A production start (`TM_ENV=production`) also needs
+The runner applies all 20 (`0001`–`0020`) exactly once each and records them; running it again changes nothing, and it refuses a changed file, a database ahead of the checkout or a hole in the history (see `control-plane/migrations/README.md` "The runner and the tracker"; a plain `psql` loop is valid only on an empty database). A production start (`TM_ENV=production`) also needs
 `TM_SUPABASE_KEY` (and `TM_FRONTDOOR_TOKEN` to call the sync endpoint) — see [`Docs/install-and-deploy.md`](Docs/install-and-deploy.md) §3.1.
 
 Build the box (no Ruby on the host — it's containerized), from the repo root:

@@ -108,6 +108,11 @@ row id.
 are malformed), `pending = total - settled`. Rows that share a work item settle together, so **`pending` reaches 0 exactly when the
 job is complete**, duplicates included. `complete` is still decided from the work items (never from these counts).
 
+Since 0020 ([ADR-0023](adr/ADR-0023-cancel-a-bulk-job-and-vendor-reachability.md)) a job can be cancelled (`POST /v1/jobs/{id}/cancel`, [`api-contract.md`](api-contract.md) "Cancelling a job"). The status
+then also carries `cancel_requested` and a `cancelled` count, in `counts` and in `totals`: `cancelled` is the number of **rows** whose check never began
+(no verdict, free), **`pending = total - settled - cancelled`**, and a complete job has `total = settled + cancelled`. For a job never cancelled `cancelled` is `0` and everything
+above reads as it always did. A row that shares a cancelled work item (a duplicate) is cancelled with it, and the results serve it with status `cancelled`.
+
 ## 5. Results: `GET /v1/jobs/{id}/results?cursor=&limit=`
 
 One element per input row that has an outcome, **ordered by `ordinal`**. Each element is the `/v1/verify` verdict object, key for

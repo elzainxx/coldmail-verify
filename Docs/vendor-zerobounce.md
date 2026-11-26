@@ -57,6 +57,35 @@ Evaluated in this order. The first six are decided once at startup by `buildExte
 
 A call that passes all twelve is ONE `GET /v2/validate` carrying only `api_key`, `email`, an **empty** `ip_address` and `timeout` (address-only egress, [privacy §7.2](history/phase-6-fallback-spec.md)). A queued escalation's spend record is written inside the settlement compare-and-set (spend-once, unchanged).
 
+### 2a. "Can a vendor answer happen now?" — one predicate, and where the platform reads it (owner ruling C3, 0020)
+
+Gates 1, 2, 3, 4, 5, 6 and 8 above are **configuration**: switches that are on or off at a given moment. They are collected in ONE type, `external.Gate`
+(`control-plane/internal/external/gate.go`), derived in ONE place from the configuration and the environment (`config.Config.VendorGate`), and answered by ONE
+function, `Gate.Reachable()`:
+
+| Gate field | The switch | Table row above |
+|---|---|---|
+| `FallbackRungOn` | `TM_FALLBACK_MODE=enabled` (`off` is the global-fallback-kill and closes it over every other switch) | 1, 7 |
+| `DPAConfirmed` | `TM_EXTERNAL_DPA_CONFIRMED` is exactly `true` | 2 |
+| `PolicyBlock` | the policy carries an `external` block that names a vendor | 3 |
+| `VendorKey` | a non-blank value in the environment variable `TM_EXTERNAL_ZEROBOUNCE_KEY_ENV` names (**presence only**: the value is never kept) | 4 |
+| `AdapterConfig` | the adapter would accept its base URL and timeout (`external.CheckZeroBounceConfig`, the validation `NewZeroBounce` itself builds from) | 5 |
+| `PolicyOptsIn` | that block is enabled and its `route_when` names at least one of the four residue classes (`external.PolicyOptsIn`, which `runExternal` calls too) | 8 |
+| `SpendCapPositive` | `TM_EXTERNAL_DAILY_SPEND_CAP` is above 0 (`external.SpendCapAllowsCalls`, which `Decide` calls too) | 6 |
+
+`Gate.Wirable()` (the first five) is what `buildExternal` builds the stage from, and it logs the closed switches by name; `Gate.Reachable()` (all seven) is what
+the stage can actually do: a stage that is wired with a cap of 0 exists and refuses every call, so it is wirable and not reachable. Rows 9 to 12 (the residue
+class, the budget and breaker state, the 429 pause, the in-flight collapse) are **state or per-call**, not switches, and are not part of the answer.
+
+**`GET /v1/describe` publishes `vendor_fallback.reachable` = `Gate.Reachable()`**, computed per request ([`api-contract.md`](api-contract.md) "`GET /v1/describe`"). The
+platform reads it at preview and at confirm to decide whether a job reserves the vendor unit's price. It reveals **no key, no variable name and no reason**
+(PROJECT_RULES §3). Because the stage and the field are built from the same predicate they cannot disagree, and that is held by tests that drive the real
+thing, not by reading the code: `TestVendorGate_WiringFollowsTheGate` (the stage is built exactly when `Wirable()`), `TestVendorGate_ReachableMeansTheRealStageCallsTheVendor`
+(against the stand-in: a vendor request exactly when `Reachable()`, for every switch off alone), `TestStage_CallsTheVendorExactlyWhenTheGateIsReachable` (the
+call-time switches over the real stage with the mock vendor, each row's outcome typed in the test) and `TestDescribeVendorFallback_*` (the live handler).
+What it does **not** say: today's spend already used, an open breaker, or whether a given address is a residue; kill-switch Rung 4 (a paused drainer) is
+reported by `processing_paused`, not here.
+
 ---
 
 ## 3. Dials

@@ -203,6 +203,28 @@ So the stranded batch is not recoverable until its lease is **one TTL old**, and
 slower than the TTL is reclaimed under a live holder, so keep the TTL above the real worst-case attempt time, and never below the
 deadline. **Every** stop that interrupts a batch leaves the rest of it leased, a graceful one included: on shutdown the drainer returns mid-batch and does not release its leases. The platform harness has proved the graceful case; a SIGKILL in the middle of a send is not covered by any test here.
 
+### 5.3 A caller cancelled a job (owner ruling C2, migration `0020`)
+
+`POST /v1/jobs/{id}/cancel` ([`api-contract.md`](api-contract.md) "Cancelling a job") is the caller's, not yours, but you will see its effects. What to expect, and what to check:
+
+- **What changes.** The job's not-yet-claimed work items become `cancelled` (their plaintext addresses are purged at once, DR-4), `jobs.cancelled_at` is set, and the drainer
+  stops probing the job: the claim never leases its items again and each leased item is checked against the job just before its probe. A probe already in flight finishes
+  and settles. `SELECT status, count(*) FROM verify.work_items WHERE job_id = '<id>' GROUP BY status` shows `settled`/`dead` (the checks that ran) and `cancelled` (the rest); the
+  LOG holds nothing for a cancelled item.
+- **A cancel never needs the drainer to run** and is not stopped by kill-switch Rung 4 (it only withdraws queued work). Under Rung 4 the in-flight items are none, so the job completes
+  at once.
+- **After a stop or a crash.** The batch the dead process held stays `in_flight` under its dead lease (§5.2). A cancel does not touch leased items, so the job is **not
+  complete** until the reclaim sweep sees those leases expire (one lease TTL), and then the sweep ends them `cancelled` (never `ready`). A cancelled job that "will not complete"
+  more than one TTL after a restart has a lease that is not expiring: look at `locked_at` of its `in_flight` items.
+- **It cannot be undone.** A `cancelled` item never becomes work again (no statement moves it), and there is no down migration: to re-verify, submit a new job.
+
+### 5.4 Is the vendor reachable? (`vendor_fallback` in `describe`, owner ruling C3)
+
+`GET /v1/describe` carries `vendor_fallback.reachable`: `true` only when **every** switch of the paid fallback is on at this moment (the rung, the DPA flag, the key variable, a daily cap above 0,
+the adapter configuration, the policy opting in), from the same predicate the stage is wired from ([`vendor-zerobounce.md`](vendor-zerobounce.md) §2a). The platform reads it to decide whether a job reserves the
+vendor's price. For you it is a quick test that the enablement runbook ([`vendor-zerobounce.md`](vendor-zerobounce.md) §8) took: after step 6 it must read `true`; after the global-fallback-kill
+(`TM_FALLBACK_MODE=off`, restart) or a cap of `0` it must read `false`. It never says which switch is closed: the boot log does (`external: ...` names the missing one, and a wired-but-closed stage logs `wired but NOT reachable — closed switch(es): ...` by switch name, never a value).
+
 ---
 
 ## 6. What the alerts mean

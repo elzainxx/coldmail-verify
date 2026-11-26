@@ -96,7 +96,7 @@ func (m *MemStore) JobStatusSnapshot(_ context.Context, jobID, ownerUserID strin
 	}
 	complete := true
 	for _, w := range m.workItems {
-		if w.JobID == jobID && w.Status != "settled" && w.Status != "dead" {
+		if w.JobID == jobID && !isFinalWorkItemStatus(w.Status) { // settled | dead | cancelled (0020)
 			complete = false
 			break
 		}
@@ -122,6 +122,9 @@ func (m *MemStore) JobStatusSnapshot(_ context.Context, jobID, ownerUserID strin
 			verdictID = r.VerificationID
 		} else if w, found := m.workItems[r.WorkItemID]; found && (w.Status == "settled" || w.Status == "dead") && w.VerificationID != "" {
 			verdictID = w.VerificationID
+		} else if found && w.Status == vocab.StatusCancelled {
+			snap.Totals.Cancelled++ // 0020: a cancelled row has no verdict and is not settled
+			continue
 		} else {
 			continue // not settled yet
 		}
@@ -132,7 +135,7 @@ func (m *MemStore) JobStatusSnapshot(_ context.Context, jobID, ownerUserID strin
 			}
 		}
 	}
-	snap.Totals.Pending = snap.Totals.Submitted - snap.Totals.Settled
+	snap.Totals.Pending = snap.Totals.Submitted - snap.Totals.Settled - snap.Totals.Cancelled
 	return snap, true, nil
 }
 

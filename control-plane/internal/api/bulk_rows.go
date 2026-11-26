@@ -21,6 +21,7 @@ import (
 	"github.com/coldmail-verify/control-plane/internal/queue"
 	"github.com/coldmail-verify/control-plane/internal/store"
 	"github.com/coldmail-verify/control-plane/internal/verdict"
+	"github.com/coldmail-verify/control-plane/internal/vocab"
 )
 
 // The two issue slugs this feature adds to the fixed field-issue vocabulary (errors.go). Additive-only, like the
@@ -59,6 +60,34 @@ type bulkResultElement struct {
 	// an earlier one (such rows share one check and one verdict; the platform charges the address once). Absent on a
 	// first row and on every malformed row. A pointer so that a duplicate of row 0 says `0` rather than vanishing.
 	DuplicateOf *int `json:"duplicate_of,omitempty"`
+}
+
+// cancelledResponse is the Door-1-shaped element of a row whose job was cancelled before its check began (0020, ADR-0023). Every key of the verdict object
+// is present, so a consumer that parses a verdict parses it unchanged, and the values say "no verdict" without borrowing one:
+//
+//	status "cancelled", reason "cancelled_by_caller"   (words outside the verdict vocabularies, vocab.NonVerdictStatuses / NonVerdictReasons: a consumer that
+//	                                                    does not know them treats the status as `unknown` and the reason as opaque, Door 1)
+//	confidence 0                                        (nothing supports any answer)
+//	recommendation "review"                             (the neutral word, kept only so the key holds a legal value; it is not an assessment: the address was
+//	                                                    never checked)
+//	email "", flags {}, signals {}, raw null            (no plaintext survives a cancel, and no engine was consulted)
+//	domain, meta.policy, meta.policy_version            (the three facts the work item holds)
+//
+// It does NOT pass verdict.Response.Valid(), by design: Valid() is the guard of a VERDICT, and a verdict is never `cancelled`.
+func cancelledResponse(row store.WorkItemResult) verdict.Response {
+	return verdict.Response{
+		APIVersion:     verdict.APIVersion,
+		Status:         vocab.Status(vocab.StatusCancelled),
+		Reason:         vocab.Reason(vocab.ReasonCancelledByCaller),
+		Confidence:     0,
+		Recommendation: vocab.RecReview,
+		Email:          "",
+		Domain:         row.Verdict.Domain,
+		Flags:          map[string]bool{},
+		Signals:        map[string]any{},
+		Meta:           verdict.Meta{Policy: row.Verdict.PolicyKey, PolicyVersion: row.Verdict.PolicyVersion},
+		Raw:            nil,
+	}
 }
 
 // malformedRowJSON is one entry of the create response's malformed_rows.
