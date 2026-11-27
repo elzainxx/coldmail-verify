@@ -66,6 +66,12 @@ func vendorServer(t *testing.T, env map[string]string, withPolicy bool) *Server 
 			t.Fatalf("policy: %v", err)
 		}
 		srv.WithVerifier(stubVerifier{}, def)
+		// The second served policy, wired as cmd/control-plane wires it (ADR-0024): describe then carries vendor_fallback.opt_out_policy beside reachable.
+		twin, err := policy.ColdEmailNoVendorDefinition()
+		if err != nil {
+			t.Fatalf("opt-out policy: %v", err)
+		}
+		srv.WithOptOutPolicy(twin)
 	}
 	return srv
 }
@@ -155,7 +161,7 @@ func TestDescribeVendorFallback_IsComputedPerRequest(t *testing.T) {
 	}
 }
 
-// The field is `{"reachable": bool}` and nothing more, the body holds no key (a run-time-generated canary, with a control that finds a planted one) and
+// The field is `{"reachable": bool, "opt_out_policy": "<policy key>"}` and nothing more, the body holds no key (a run-time-generated canary, with a control that finds a planted one) and
 // no name of any vendor switch, and describe's other top-level keys are all still there with `vendor_fallback` the only addition.
 func TestDescribeVendorFallback_RevealsNothingAndChangesNothingElse(t *testing.T) {
 	key := runtimeKey(t)
@@ -170,9 +176,10 @@ func TestDescribeVendorFallback_RevealsNothingAndChangesNothingElse(t *testing.T
 	body := rec.Body.String()
 	d := jsonMap(t, rec.Body.Bytes())
 
+	// {reachable} since 0020, and ADDITIVELY {reachable, opt_out_policy} since ADR-0024: nothing else, and reachable keeps its meaning.
 	vf := d["vendor_fallback"].(map[string]any)
-	if len(vf) != 1 || vf["reachable"] != true {
-		t.Errorf("vendor_fallback = %v, want exactly {reachable: true}", vf)
+	if len(vf) != 2 || vf["reachable"] != true || vf["opt_out_policy"] != policy.ColdEmailNoVendorKey {
+		t.Errorf("vendor_fallback = %v, want exactly {reachable: true, opt_out_policy: %q}", vf, policy.ColdEmailNoVendorKey)
 	}
 	leaks := func(s string) []string {
 		var out []string

@@ -126,6 +126,9 @@ type Server struct {
 	pinger       Pinger        // nil => no DB reachable; /readyz reports db:false (item 10)
 	bulkMaxAddrs int           // §7.5 submission cap; 0 => the built-in safe hard cap (dial UNSET)
 	defPolicy    *policy.Definition
+	// optOutPolicy is the SECOND served policy: the default's twin without the `external` block (ADR-0024; the per-user vendor opt-out). nil => the module
+	// serves exactly one policy, and describe publishes no vendor_fallback.opt_out_policy.
+	optOutPolicy *policy.Definition
 	now          func() time.Time
 	// getenv is the environment lookup behind vendor_fallback.reachable (the vendor key is looked up, by PRESENCE only, in the variable the key dial names).
 	// os.Getenv in production; WithEnv replaces it so a test can flip the key without touching the process environment.
@@ -157,6 +160,33 @@ func (s *Server) WithVerifier(v Verifier, def *policy.Definition) *Server {
 	s.verifier = v
 	s.defPolicy = def
 	return s
+}
+
+// WithOptOutPolicy attaches the second served policy: the default policy's twin WITHOUT the `external` block (policy.ColdEmailNoVendorDefinition,
+// ADR-0024), under which a job can never reach the paid vendor. Once attached, a sync verify or a bulk job may name it in `policy`, and GET /v1/describe
+// publishes its key as `vendor_fallback.opt_out_policy`. Call it only when the policy is also resolvable by the queue drainer (main.go's policyResolver)
+// and its record is in the store: a name the module accepts must be a name it can run. A definition that still carries an escalating `external` block is
+// refused (nil is kept): attaching it would publish a policy as an opt-out that is not one.
+func (s *Server) WithOptOutPolicy(def *policy.Definition) *Server {
+	if def == nil || !def.OptsOutOfVendor() {
+		s.optOutPolicy = nil
+		return s
+	}
+	s.optOutPolicy = def
+	return s
+}
+
+// policyNamed resolves the `policy` field of a verify or bulk request to the definition that governs it. "" is the default policy (an omitted field and the
+// default's key are one request); the second served policy's key selects the opt-out twin; any other name is not served (ok=false), exactly as before the
+// second policy existed. The version is never named by a caller: it is the one the build serves.
+func (s *Server) policyNamed(name string) (def *policy.Definition, ok bool) {
+	switch {
+	case s.defPolicy != nil && (name == "" || name == s.defPolicy.Key):
+		return s.defPolicy, true
+	case s.optOutPolicy != nil && name == s.optOutPolicy.Key:
+		return s.optOutPolicy, true
+	}
+	return nil, false
 }
 
 // WithPinger attaches the readiness DB probe (fix-plan item 10). Separate from WithVerifier even
@@ -383,14 +413,15 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, codeUnavailable, "orchestrator or policy not wired (no DB/pepper)")
 		return
 	}
-	// P1 ships exactly one policy (the default). A request naming a different policy is
-	// not-found for now (the seam for multiple policies exists in the store/§4.6).
-	if req.Policy != "" && req.Policy != s.defPolicy.Key {
+	// The module serves the default policy and, since ADR-0024, its twin without the `external` block (the per-user vendor opt-out). A request naming any
+	// other policy is not-found, exactly as it always was (the seam for more policies exists in the store/§4.6).
+	def, served := s.policyNamed(req.Policy)
+	if !served {
 		writeErr(w, codeValidationFailed, "request named a policy this build does not serve", fieldDetail{Field: "policy", Issue: issueNotFound})
 		return
 	}
 
-	resp, err := s.verifier.Verify(r.Context(), req.Email, s.defPolicy)
+	resp, err := s.verifier.Verify(r.Context(), req.Email, def)
 	if err != nil {
 		if errors.Is(err, orchestrator.ErrNotReady) {
 			writeErr(w, codeUnavailable, "orchestrator or policy not wired (no DB/pepper)")
@@ -509,7 +540,10 @@ func (s *Server) handleBulkSubmit(w http.ResponseWriter, r *http.Request) {
 			fieldDetail{Field: rowsField, Issue: issueOutOfRange})
 		return
 	}
-	if req.Policy != "" && req.Policy != s.defPolicy.Key {
+	// The governing policy: the default's, or the opt-out twin's (ADR-0024). Any other name is refused as it always was. Everything below that depends on the
+	// policy (the job's and the work items' policy key and version, the idempotency identity of every row and the request fingerprint) is taken from `def`.
+	def, served := s.policyNamed(req.Policy)
+	if !served {
 		writeErr(w, codeValidationFailed, "request named a policy this build does not serve", fieldDetail{Field: "policy", Issue: issueNotFound})
 		return
 	}
@@ -540,9 +574,9 @@ func (s *Server) handleBulkSubmit(w http.ResponseWriter, r *http.Request) {
 	if hasIdemKey {
 		// KEYED (0019): scoped to the AUTHENTICATED caller (callerID, from the credential), never to anything in the body. A repeat with the same
 		// request is the ORIGINAL job (res.Replayed); the same key with another request creates nothing and is a 409.
-		res, err = s.bulk.SubmitBulkRowsKeyed(r.Context(), bulkRows(req), s.defPolicy, req.CallerRef, ownerUserID, queue.IdemInput{CallerID: callerID, Key: idemKey})
+		res, err = s.bulk.SubmitBulkRowsKeyed(r.Context(), bulkRows(req), def, req.CallerRef, ownerUserID, queue.IdemInput{CallerID: callerID, Key: idemKey})
 	} else {
-		res, err = s.bulk.SubmitBulkRows(r.Context(), bulkRows(req), s.defPolicy, req.CallerRef, ownerUserID)
+		res, err = s.bulk.SubmitBulkRows(r.Context(), bulkRows(req), def, req.CallerRef, ownerUserID)
 	}
 	if err != nil {
 		if errors.Is(err, queue.ErrIdempotencyKeyReused) {

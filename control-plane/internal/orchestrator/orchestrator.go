@@ -421,6 +421,18 @@ func (o *Orchestrator) compute(ctx context.Context, rawEmail string, def *policy
 	// a re-uploaded list returns the cached rented verdict with NO second vendor call (escalate-once
 	// at verdict-mint, GAP-43): the cache hit path (computeFromCache) never reaches this stage.
 	cacheable := smtp.CacheableReason(v.Status, v.Reason) && !provisional
+	// THE CACHE RULE OF A POLICY THAT NEVER ESCALATES (the per-user vendor opt-out, ADR-0024). The cache is keyed (email_hash, config_fingerprint), not by
+	// policy, so an entry is shared by every policy: a vendor-derived entry (external_verified) may answer an opted-out job (nothing is sent to the vendor
+	// for THAT job; the cache read is above and unchanged), but an opted-out job must never LEAVE an entry that would shadow the vendor policy. The one verdict
+	// that differs between the two policies is the residue the vendor policy would have escalated (catch_all, provider_no_smtp); written by an opted-out job
+	// it would answer the next vendor-policy job from the cache and that job would never reach the vendor stage (a downgrade for the user who opted in).
+	// Every other verdict is the same under both policies, and is cached and shared as ever. The residue is simply not remembered by the opted-out job: the
+	// price is one more probe the next time it is asked, and the vendor policy's own behaviour is unchanged (this branch is not taken for it).
+	if cacheable && def.OptsOutOfVendor() {
+		if _, residue := classifyResidue(v, false /* the inline classes: the only ones a cache write could hold */); residue {
+			cacheable = false
+		}
+	}
 	return computed{
 		resp: resp, row: row, kind: logFull,
 		emailHash: emailHash, domain: domain, prov: prov, cacheable: cacheable, rawBlob: rawBlob,

@@ -28,11 +28,11 @@ checked against the code on 2026-11-13.
 | [`failure-origin.md`](failure-origin.md) | `signals.failure_origin` (`own` / `remote` / `undetermined`) on every `unknown` result: who failed when M1 could not answer, the one place it is computed, the mapping table (one row per code path that yields `unknown`), the cases that cannot be classified honestly, and the tests that hold it. |
 | [`api-contract.md`](api-contract.md) | The served HTTP surface, verified against the code on every `go test`; Appendix A reads a verdict in plain language. |
 | [`security-posture.md`](security-posture.md) | Assets, secrets and custody, data protection, authentication, the verifier node's four layered controls, supply chain, and the unbuilt-controls list. |
-| [`go-live-checklist.md`](go-live-checklist.md) | One ordered path to live; 44 items, each ✅ done (with evidence), ⏳ owner-only, or 🔧 not built yet. |
-| [`future-work.md`](future-work.md) | The 20 real-world-gated rows, the in-repo build tasks (FW-1…5), the sub-decisions that still need an owner (FW-6…9), and what has closed since. |
+| [`go-live-checklist.md`](go-live-checklist.md) | One ordered path to live; 47 items, each ✅ done (with evidence), ⏳ owner-only, or 🔧 not built yet. |
+| [`future-work.md`](future-work.md) | The 19 real-world-gated rows (H2 closed 2026-11-27), the in-repo build tasks (FW-1, FW-2, FW-4, FW-5), the sub-decisions that still need an owner (FW-6…9, FO-2), and what has closed since. |
 | [`open-decisions.md`](open-decisions.md) | Rulings of record: DR-1…DR-5, the owner-OQ register, the post-arc rulings (ADR-0015…0021). **Zero open items.** |
 | [`test-strategy.md`](test-strategy.md) | The test discipline and the CI shape; rule 7 of the enumeration gate requires every `scripts/check-*.sh` to be named here. |
-| [`adr/`](adr/) | 23 architecture decision records (ADR-0001…0023; next is 0024). Anything that touches a one-way door, or gates a cross-phase decision, is an ADR. Index: [`adr/README.md`](adr/README.md). |
+| [`adr/`](adr/) | 24 architecture decision records (ADR-0001…0024; next is 0025). Anything that touches a one-way door, or gates a cross-phase decision, is an ADR. Index: [`adr/README.md`](adr/README.md). |
 | `truemail-architecture-detailed.svg` | The architecture diagram (a design-time picture; [`architecture.md`](architecture.md) is current). |
 | [`../PROJECT_RULES.md`](../PROJECT_RULES.md) | **The constitution** — five doors, first-class `unknown`, two vocabularies, shadow-mode, the kill-switch ladder. Stays at the repo root. |
 

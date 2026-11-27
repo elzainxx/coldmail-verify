@@ -74,6 +74,14 @@ func (d *Definition) ExternalGateFacts() (namesVendor, optsIn bool) {
 	return external.PolicyNamesVendor(d.External.Vendor), external.PolicyOptsIn(d.External.Enabled, d.External.RouteWhen)
 }
 
+// OptsOutOfVendor reports whether this policy can never escalate an address to the paid vendor: it has no `external` block (the per-user opt-out policy,
+// ColdEmailNoVendorKey), or its block is disabled or routes no residue class. It is the negation of the policy half of the gate (ExternalGateFacts'
+// optsIn), so the stage, the cache rule and describe cannot read the policy three ways. Nil-safe: no policy escalates nothing.
+func (d *Definition) OptsOutOfVendor() bool {
+	_, optsIn := d.ExternalGateFacts()
+	return !optsIn
+}
+
 // RateLimits carries the token-bucket + jitter DIALs per provider bucket (§4.2). All values are
 // dials; the STRUCTURE is additive-only. MaxInflight is the per-(node × provider) concurrency cap
 // (the primary reputation guard — §4.2); the token-bucket (max_starts_per_window over window_s)

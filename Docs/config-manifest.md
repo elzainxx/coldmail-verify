@@ -50,7 +50,7 @@ It does not resolve open questions or set UNSET values — those are owner decis
 ### 1.3 Policy feature-flags (shape frozen, contents are dials)
 | name | type | default | turning it off / mis-setting | blast radius | source |
 |---|---|---|---|---|---|
-| **active policy per request** | feature-flag | `cold-email` v1 | wrong policy → wrong gate/flag behavior | per-request | P1 §3.1.1, §7.3 |
+| **active policy per request** | feature-flag | `cold-email` v1; the request may name `cold-email-no-vendor` v1 instead (the per-user vendor opt-out, ADR-0024) | wrong policy → wrong gate/flag behavior | per-request | P1 §3.1.1, §7.3 |
 | **`policies.is_default` single-default** | feature-flag | one system-wide default (OQ-23), partial unique index | multiple defaults → ambiguous selection | brain-wide | P1 §4.6, OQ-23 |
 | **policy `order`** (which layers run, in sequence) | feature-flag | LOCKED shape / DIAL contents | reorder → changes stop-early / cheapest-sufficient behavior | brain-wide | P1 §7.2 |
 | **policy definition = open object** | feature-flag | open/extensible, tolerate unknown keys (OQ-25) | closed struct → later phases can't add keys | brain-wide | P1 §7.2, OQ-25 |
@@ -399,7 +399,7 @@ These promote the §5.2/§5.3 dials from `buildQueue` code-defaults to readable 
 | name | type | default | mis-setting effect | blast radius | source |
 |---|---|---|---|---|---|
 | **vendor API key** (per adapter) | secret | UNSET — held brain-side in secrets, rotated (§7.4) | missing → layer disabled; leaked → vendor account abuse + budget burn + enumeration oracle | brain-wide / cost | P6 §7.2, §7.4, §8.3 |
-| **`external` layer enabled** (per policy) | feature-flag | enabled in cold-email (OQ-P6-2); a policy without the block = **the privacy opt-out lever** | disabled → residue settles internally (more unknown/risky) | per-policy / privacy | P6 §3.2, §7.5, OQ-P6-6 |
+| **`external` layer enabled** (per policy) | feature-flag | enabled in cold-email (OQ-P6-2); a policy without the block = **the privacy opt-out lever**, served since ADR-0024 as `cold-email-no-vendor` | disabled → residue settles internally (more unknown/risky) | per-policy / privacy | P6 §3.2, §7.5, OQ-P6-6 |
 | **`external` layer position in `order`** | feature-flag | LAST (most expensive, runs only on residue) | earlier → escalates non-residue, blows budget | cost | P6 §3.1 |
 | **`vendor`** selector (adapter) | feature-flag | `millionverifier` (OQ-P6-8, one at launch); swappable | — | brain-wide | P6 §3.2, §8, OQ-P6-8 |
 | **one vendor vs two (A/B)** | feature-flag | one at launch (OQ-P6-8); multi-vendor = SEAM P7 | — | brain-wide | P6 §8.4, OQ-P6-8 |

@@ -346,7 +346,7 @@ Every endpoint is proven in-process locally (Go `httptest`, the fork's RSpec req
 code), because a long-lived server could not be run and killed reliably on the Windows dev host. That does not
 exercise port binding, real socket serialisation, production middleware ordering or TLS. **On the first Linux
 host, run this against a live server and confirm the results match the in-process ones**
-(`future-work.md` H1/H2; go-live G1.11). Almost certainly it just works — but it is verified there, not assumed.
+(`future-work.md` H1; go-live G1.11). Almost certainly it just works — but it is verified there, not assumed.
 
 ```bash
 # 1. Start the control-plane on a real port:
@@ -372,13 +372,13 @@ docker run -d --name vn -e VERIFIER_EMAIL=… -e ACCESS_TOKENS=<tok> -p 3000:300
 curl -fsS http://127.0.0.1:3000/healthcheck
 curl -fsS -H "authorization: <tok>" http://127.0.0.1:3000/v1/audit        # host_audit shape; also /v1/config, /v1/stats, /v1/catchall/:domain
 
-# 5. If TLS terminates at the app (not a proxy), repeat 2–3 over https:// and confirm the certificate is served
-#    and verified. Which of the two a deployment uses is its own decision (go-live G1.11).
+# 5. (No https leg: no module terminates TLS. The platform's public edge does, and the platform reaches this module over
+#    the private network; owner ruling, platform Phase 5, go-live G1.18. Bind TM_LISTEN_ADDR to the private address.)
 ```
 
 **Pass:** the live results match the in-process results for the verdict matrix, auth behaves as in
 [`api-contract.md`](api-contract.md), the LOG rows are correct (`from_cache` on a repeat, a redacted transcript),
-and the node endpoints respond per contract — over a real socket, and TLS if terminated at the app.
+and the node endpoints respond per contract — over a real socket, in plain HTTP on the private network.
 
 ---
 

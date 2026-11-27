@@ -132,6 +132,10 @@ func buildAPI(appCtx context.Context, cfg config.Config, sec *secrets.Secrets, h
 		log.Printf("verify: could not ensure default policy (%v) — /v1/verify not wired", err)
 		return srv
 	}
+	// The SECOND served policy (ADR-0024, the per-user vendor opt-out): the default's twin without the `external` block. Served only when its record is in
+	// the store too; nil on any failure, which leaves the module serving the default alone and describe publishing no opt_out_policy. A platform that asks
+	// for the opt-out then gets a refusal, never a job that could reach the vendor.
+	optOut := loadOptOutPolicy(ctx, pg)
 	// Phase 2/3: wire the SMTP stage IF SMTP is enabled (kill-switch not Rung 1) AND a node list
 	// exists. Otherwise the orchestrator stays cheap-layers-only (P1 steady state / Rung 3). P3 also
 	// registers each node in the `nodes` table (provisioning) + starts the minimal re-audit ticker
@@ -181,14 +185,54 @@ func buildAPI(appCtx context.Context, cfg config.Config, sec *secrets.Secrets, h
 	// assembled means all four early returns leave the pinger nil, and a nil pinger reports
 	// db:false → not_ready, which is the honest answer in every one of those states.
 	srv = srv.WithVerifier(orch, def).WithCallerAuth(pg).WithPinger(pg)
+	if optOut != nil {
+		srv = srv.WithOptOutPolicy(optOut)
+		log.Printf("verify: opt-out policy served (policy=%s v%d: no external block, so no address under it can reach the vendor)", optOut.Key, optOut.Version)
+	}
 
 	// P5 queue (§3/§7): wire the bulk endpoint + start the drainer, IFF the DR-4 key is present.
 	// The queue holds plaintext at rest (the one bounded Door-3 exception), so it MUST NOT start
 	// without its at-rest encryption key — a queue-enabled brain with no key is honestly not-ready
 	// (the bulk endpoints return 503), never silently storing plaintext. The drainer reuses the
-	// SAME orch (its ComputeForQueue runs the identical P4 gates — §8 master invariant).
-	buildQueue(appCtx, cfg, sec, pg, orch, hasher, def, srv, cfgFingerprint)
+	// SAME orch (its ComputeForQueue runs the identical P4 gates — §8 master invariant). The drainer
+	// resolves each work item's policy by (key, version), so the opt-out twin is handed to it too.
+	var extraPolicies []*policy.Definition
+	if optOut != nil {
+		extraPolicies = append(extraPolicies, optOut)
+	}
+	buildQueue(appCtx, cfg, sec, pg, orch, hasher, def, srv, cfgFingerprint, extraPolicies...)
 	return srv
+}
+
+// policyEnsurer is the one store method the seeding of the opt-out policy needs (the tests drive it with a fake; *store.PG satisfies it).
+type policyEnsurer interface {
+	EnsurePolicy(ctx context.Context, key string, version int, definition []byte, asDefault bool) error
+}
+
+// loadOptOutPolicy builds the second served policy (policy.ColdEmailNoVendorDefinition: the default's twin without the `external` block) and seeds its
+// record into the store beside the default's (idempotent, never the default: asDefault=false, so the single-default index is untouched). It returns nil,
+// having logged why, when the policy cannot be built or recorded; the caller then serves the default policy alone. A policy that opts in to the vendor is
+// never returned from here, whatever the data says (the same refusal the API's WithOptOutPolicy makes).
+func loadOptOutPolicy(ctx context.Context, st policyEnsurer) *policy.Definition {
+	def, err := policy.ColdEmailNoVendorDefinition()
+	if err != nil {
+		log.Printf("verify: opt-out policy load failed (%v) — only the default policy is served", err)
+		return nil
+	}
+	if !def.OptsOutOfVendor() {
+		log.Printf("verify: opt-out policy %s still carries an escalating external block — not served", def.Key)
+		return nil
+	}
+	raw, err := policy.ColdEmailNoVendorDefinitionJSON()
+	if err != nil {
+		log.Printf("verify: opt-out policy data failed (%v) — only the default policy is served", err)
+		return nil
+	}
+	if err := st.EnsurePolicy(ctx, def.Key, def.Version, raw, false); err != nil {
+		log.Printf("verify: could not ensure the opt-out policy (%v) — only the default policy is served", err)
+		return nil
+	}
+	return def
 }
 
 // buildQueue wires the P5 bulk submitter + starts the drainer on appCtx, but ONLY when the DR-4
@@ -209,7 +253,10 @@ func buildAPI(appCtx context.Context, cfg config.Config, sec *secrets.Secrets, h
 // Paths that never reach buildQueue (no pepper, no DSN, store open failed, policy load/seed failed)
 // need no declaration: buildAPI returns before WithPinger on every one of them, so /readyz is already
 // not-ready there with db:false.
-func buildQueue(appCtx context.Context, cfg config.Config, sec *secrets.Secrets, pg *store.PG, orch *orchestrator.Orchestrator, hasher *hash.Hasher, def *policy.Definition, srv *api.Server, cfgFingerprint string) {
+//
+// def is the default policy; extra are the other policies the module serves (the opt-out twin, ADR-0024): the drainer resolves a work item's policy by the
+// (key, version) the item was enqueued under, so a policy the API accepts and the resolver does not know would settle its items unknown/unknown_error.
+func buildQueue(appCtx context.Context, cfg config.Config, sec *secrets.Secrets, pg *store.PG, orch *orchestrator.Orchestrator, hasher *hash.Hasher, def *policy.Definition, srv *api.Server, cfgFingerprint string, extra ...*policy.Definition) {
 	key, prev, ok := sec.QueueAddrKey()
 	if !ok {
 		log.Printf("queue: %s not set — bulk endpoint disabled (won't store plaintext without the DR-4 key)", secrets.EnvQueueAddrKey)
@@ -246,7 +293,7 @@ func buildQueue(appCtx context.Context, cfg config.Config, sec *secrets.Secrets,
 	}
 	leaseTTL := cfg.QueueLeaseTTL(maxSMTP)
 	drainer, err := queue.NewDrainer(queue.Deps{
-		Store: pg, Compute: orch, Policy: policyResolver{def: def}, Cipher: cipher, Backoff: bo,
+		Store: pg, Compute: orch, Policy: policyResolver{defs: append([]*policy.Definition{def}, extra...)}, Cipher: cipher, Backoff: bo,
 		WorkerID: "drainer-1", LeaseTTL: leaseTTL, MaxSMTPDeadline: maxSMTP,
 		MaxAttempts: cfg.Dials.QueueMaxAttempts, MaxRetryAge: cfg.QueueMaxRetryAge(), ErrorMaxAttempts: cfg.Dials.QueueErrorMaxAttempts,
 		BatchSize: cfg.Dials.QueueDrainBatchSize, IdlePoll: cfg.QueueDrainIdlePoll(),
@@ -409,14 +456,15 @@ func configToBreaker(cfg config.Config) external.BreakerParams {
 	}
 }
 
-// policyResolver adapts the single default policy to queue.PolicyResolver. P5 ships one policy (as
-// P1 did); a request for a different (key,version) is not-found. When multi-policy lands, this
-// resolves from the policy store instead.
-type policyResolver struct{ def *policy.Definition }
+// policyResolver adapts the policies this build serves to queue.PolicyResolver: the default and, since ADR-0024, its opt-out twin (the default without the
+// `external` block). A request for any other (key, version) is not-found. When multi-policy grows past these two, this resolves from the policy store instead.
+type policyResolver struct{ defs []*policy.Definition }
 
 func (p policyResolver) Resolve(_ context.Context, key string, version int) (*policy.Definition, error) {
-	if p.def != nil && key == p.def.Key && version == p.def.Version {
-		return p.def, nil
+	for _, d := range p.defs {
+		if d != nil && key == d.Key && version == d.Version {
+			return d, nil
+		}
 	}
 	return nil, fmt.Errorf("queue: unknown policy %s v%d", key, version)
 }

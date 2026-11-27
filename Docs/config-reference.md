@@ -50,7 +50,7 @@ Regenerate on any manifest change; CI verifies this file is up to date
 | cache key shape `(email_hash, config_fingerprint)` | LOCKED composite (OQ-9) | P1 §4.2, App B |
 | `config_fingerprint` input set | LOCKED input list; SHA-256 canonical | P1 §3.2.5, OQ-11 |
 | status / reason / recommendation vocabulary | LOCKED enum, additive-only | P1 §3.4.3 |
-| active policy per request | `cold-email` v1 | P1 §3.1.1, §7.3 |
+| active policy per request | `cold-email` v1; the request may name `cold-email-no-vendor` v1 instead (the per-user vendor opt-out, ADR-0024) | P1 §3.1.1, §7.3 |
 | `policies.is_default` single-default | one system-wide default (OQ-23), partial unique index | P1 §4.6, OQ-23 |
 | policy `order` (which layers run, in sequence) | LOCKED shape / DIAL contents | P1 §7.2 |
 | policy definition = open object | open/extensible, tolerate unknown keys (OQ-25) | P1 §7.2, OQ-25 |
@@ -159,7 +159,7 @@ Regenerate on any manifest change; CI verifies this file is up to date
 | `complete_with_unknowns` job status | informational job-status string (not verdict vocab) | P5 §7.3 |
 | `caller_ref` (opaque platform correlation) | echoed, never interpreted (two-job boundary) | P5 §7.2, §7.6, GAP-36 |
 | `TM_FRONTDOOR_MODE` (kill-switch Rung 4 — the pause) | `serving`; `accept_and_defer` = bulk still accepted, drainer STOPPED; `reject` = nothing accepted. Both pause sub-modes also 503 the sync `/v1/verify` (no deferred form of a synchronous answer) and disclose `processing_paused` on the bulk envelopes ([ADR-0015](adr/ADR-0015-rung4-pause-enforcement.md)) | kill-switch Rung 4, ADR-0015, audit D2 |
-| `external` layer enabled (per policy) | enabled in cold-email (OQ-P6-2); a policy without the block = **the privacy opt-out lever** | P6 §3.2, §7.5, OQ-P6-6 |
+| `external` layer enabled (per policy) | enabled in cold-email (OQ-P6-2); a policy without the block = **the privacy opt-out lever**, served since ADR-0024 as `cold-email-no-vendor` | P6 §3.2, §7.5, OQ-P6-6 |
 | `external` layer position in `order` | LAST (most expensive, runs only on residue) | P6 §3.1 |
 | `vendor` selector (adapter) | `millionverifier` (OQ-P6-8, one at launch); swappable | P6 §3.2, §8, OQ-P6-8 |
 | one vendor vs two (A/B) | one at launch (OQ-P6-8); multi-vendor = SEAM P7 | P6 §8.4, OQ-P6-8 |

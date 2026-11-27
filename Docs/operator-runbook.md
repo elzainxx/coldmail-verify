@@ -225,6 +225,22 @@ the adapter configuration, the policy opting in), from the same predicate the st
 vendor's price. For you it is a quick test that the enablement runbook ([`vendor-zerobounce.md`](vendor-zerobounce.md) §8) took: after step 6 it must read `true`; after the global-fallback-kill
 (`TM_FALLBACK_MODE=off`, restart) or a cap of `0` it must read `false`. It never says which switch is closed: the boot log does (`external: ...` names the missing one, and a wired-but-closed stage logs `wired but NOT reachable — closed switch(es): ...` by switch name, never a value).
 
+### 5.5 A customer opted out of the vendor (the second served policy, ADR-0024)
+
+The module serves two policies: the default, `cold-email`, and `cold-email-no-vendor`, its twin without the `external` block. A job whose `policy` is the second one cannot reach the vendor
+**whatever the switches in 5.4 say**: you do not configure it and there is nothing to switch. What you see:
+
+- **Boot.** `verify: opt-out policy served (policy=cold-email-no-vendor v1: ...)`. If instead you read `could not ensure the opt-out policy (...)` or `opt-out policy load failed (...)`, the module serves the
+  default alone: `describe` carries no `vendor_fallback.opt_out_policy` and a job that names the policy is refused (`400`, field `policy`). Fix the cause (the usual one is the `verify_app` grant on `verify.policies`,
+  `INSERT`, which the default's own seed needs too) and restart; nothing runs under the vendor-capable policy in the meantime.
+- **In the data.** `verify.verifications.policy_key = 'cold-email-no-vendor'` and `verify.jobs.policy_key` / `verify.work_items.policy_key` say which jobs were opted out; those rows have no `verify.external_calls` record.
+- **A different result for the same address.** An opted-out job leaves the residue (`catch_all`, `provider_no_smtp`) as the pool found it, where the default policy would have rented a vendor answer
+  (`external_verified`). That is the opt-out working, not a fault. An opted-out job can still be answered `external_verified` **from the cache** when another job's vendor answer for that address is still in
+  the TTL (`from_cache: true`; no request is made for it).
+- **An opted-out residue is not cached**, so the same address asked again in an opted-out job is probed again.
+- **Promoting or rolling back the version** moves both policies together (one constant; a work item enqueued under an older `policy_version` is not resolvable after a version bump, for either: it settles
+  `unknown_error` after `TM_QUEUE_ERROR_MAX_ATTEMPTS`, like any item whose policy is gone).
+
 ---
 
 ## 6. What the alerts mean

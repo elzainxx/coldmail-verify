@@ -180,6 +180,6 @@ The node probes whatever mail host a user-supplied domain publishes, so its cont
 | **A `verify_admin` holder can rewrite the LOG** | Immutability is by grant, not write-once media | FW-9 (owner decision) |
 | **Brakes have no timeout and no authenticated confirm** | They stay held until a human acts | FW-8 (owner decision) |
 | **The egress firewall and short hostname are not installed anywhere yet** | They are shipped and gated, but the real box does not exist | go-live G1.4, G1.5 |
-| **TLS termination is undecided** | Whether the app or a proxy terminates TLS is a deployment choice; neither has been exercised on a live host | go-live G1.11 |
+| **TLS is not terminated by this module, and its network posture is not yet exercised on a live host** | Decided (owner ruling, platform Phase 5): TLS ends at the platform's one public edge (Caddy, automatic HTTPS) and the module listens only on the private network, never exposed; binding `TM_LISTEN_ADDR` to the private address and the firewall are the operator's steps, not yet done on any host | go-live G1.18, G1.11 |
 | **Pepper backup/recovery drill** | The custody rule is written; the drill needs the real environment | go-live G1.14 |
 | **Host hardening of the control-plane** (brain-compromise threat model, PN-12) | Deployment concern, no host exists yet | go-live G1.15 |

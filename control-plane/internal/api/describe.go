@@ -209,7 +209,7 @@ func describedRoutes(rs []Route) []map[string]any {
 }
 
 // describeBody builds the whole document from the served route table.
-func describeBody(rs []Route, version string, vendorReachable bool) map[string]any {
+func describeBody(rs []Route, version string, vendorReachable bool, optOutPolicy string) map[string]any {
 	vocabs := map[string]any{}
 	for _, v := range describedVocabularies() {
 		vocabs[v.Name] = map[string]any{"source": "module_constant", "values": v.Values, "fields": v.Fields}
@@ -233,7 +233,7 @@ func describeBody(rs []Route, version string, vendorReachable bool) map[string]a
 		// key dial names, a daily spend cap above zero, the policy opting in, the adapter accepting its configuration; the global-fallback-kill forces it
 		// false). It is the SAME predicate the stage is wired from, computed per request, and it carries no key, no variable name and no reason (PROJECT_RULES
 		// §3: the caller learns whether, never how). It says nothing about spend already used today or an open breaker (state, not switches).
-		"vendor_fallback": map[string]any{"reachable": vendorReachable},
+		"vendor_fallback": vendorFallbackBody(vendorReachable, optOutPolicy),
 		"routes":          describedRoutes(rs),
 		"schemas":         describedSchemas(),
 		"vocabularies":    vocabs,
@@ -250,6 +250,28 @@ func describeBody(rs []Route, version string, vendorReachable bool) map[string]a
 	}
 }
 
+// vendorFallbackBody is the `vendor_fallback` object: `reachable` (owner ruling C3, above) and, ADDITIVELY since ADR-0024, `opt_out_policy`: the key of the
+// SECOND served policy, the default's twin without the `external` block, which a platform names in a job's `policy` to opt that job out of the vendor. A job
+// under it cannot reach the vendor whatever `reachable` says (the policy has no external block, so the stage never runs for it). The key is present exactly
+// when the module serves that policy, and it does not depend on `reachable`: it is there with the fallback switched off, so a platform can read it at any
+// time and need not wait for the vendor to be reachable to know the opt-out exists. It is a policy NAME, the same string a result carries in `meta.policy`:
+// no key, no switch, no variable name (PROJECT_RULES §3).
+func vendorFallbackBody(reachable bool, optOutPolicy string) map[string]any {
+	vf := map[string]any{"reachable": reachable}
+	if optOutPolicy != "" {
+		vf["opt_out_policy"] = optOutPolicy
+	}
+	return vf
+}
+
+// optOutPolicyKey is the key of the second served policy, "" when the module serves none.
+func (s *Server) optOutPolicyKey() string {
+	if s.optOutPolicy == nil {
+		return ""
+	}
+	return s.optOutPolicy.Key
+}
+
 // handleDescribe is GET /v1/describe.
 func (s *Server) handleDescribe(w http.ResponseWriter, r *http.Request) {
 	if _, _, ok := s.authenticate(r, true); !ok {
@@ -264,7 +286,7 @@ func (s *Server) handleDescribe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, codeInternalError, "describe: the served /vN routes do not name one version")
 		return
 	}
-	writeJSON(w, http.StatusOK, describeBody(rs, version, s.vendorReachable()))
+	writeJSON(w, http.StatusOK, describeBody(rs, version, s.vendorReachable(), s.optOutPolicyKey()))
 }
 
 // vendorReachable is the value of `vendor_fallback.reachable`: the external gate over the configuration this server holds, the environment as it is NOW

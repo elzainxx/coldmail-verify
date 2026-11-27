@@ -100,6 +100,11 @@ recommendation, caching and queue class are unchanged:
 
 ## 4. Cases that cannot be classified honestly
 
+> **DECIDED (owner ruling, 2026-11-27; recorded in the platform's Phase 5 decisions).** The cases below **keep `undetermined`**, which the platform treats as free. No egress probe, resolver
+> canary or other new evidence is built to move any of them to `own` or `remote`, and the question of whether to is closed (it was `FO-1` in [`future-work.md`](future-work.md); see its §6).
+> The ruling covers these six cases. It does not cover the "judgment calls on the rulings" at the end of this section, which are about rows that are already `own` or `remote`; the one that
+> rests on a premise M1 cannot verify (`dns_servfail` → `remote`) is `FO-2` in [`future-work.md`](future-work.md) §5.
+
 Every branch left `undetermined`, and why. Nothing here was forced into `own` or `remote`: each is a place where the information M1
 holds does not say whose side failed.
 

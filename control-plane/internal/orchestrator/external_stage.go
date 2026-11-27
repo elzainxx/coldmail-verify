@@ -70,18 +70,20 @@ type externalStageOutcome struct {
 // escalated, and if so the replacement verdict + spend record. It NEVER fabricates a verdict: a
 // vendor error/timeout/down or a vendor unknown yields keep_residue (Escalated=false).
 func (o *Orchestrator) runExternal(ctx context.Context, addr string, cheap policy.Verdict, class external.ResidueClass, def *policy.Definition, jobID, workItemID string, emailHash []byte) externalStageOutcome {
+	// THE POLICY IS ASKED FIRST, before anything else is touched (the per-user vendor opt-out, ADR-0024). The policy must OPT IN to fallback (the `external`
+	// block) AND to THIS residue class (route_when). A policy without the block, or one whose route_when omits this class, never escalates it — the
+	// mechanical opt-out lever (§7.5) and the per-policy cost dial (§3.2). Asked first means that for the opt-out policy (cold-email-no-vendor) this
+	// function returns before it reads the stage's wiring, the vendor's name, the durable spend facts or the budget: an opted-out address meets no part
+	// of the vendor path, whatever the operator's switches say. external.PolicyOptsIn is the policy half of the SAME predicate GET /v1/describe publishes
+	// as vendor_fallback.reachable (external/gate.go): the block is enabled and routes at least one class. RouteWhenAllows is then the per-class question
+	// the field does not ask.
+	if def == nil || def.OptsOutOfVendor() || !external.RouteWhenAllows(def.External.RouteWhen, class) {
+		return externalStageOutcome{}
+	}
+	pe := def.External
 	ext := o.external
 	// Layer OFF entirely, or the global kill-switch pulled (§ global-fallback-kill): no egress, ever.
 	if ext == nil || ext.Vendor == nil || ext.GloballyDisabled {
-		return externalStageOutcome{}
-	}
-	// The policy must OPT IN to fallback (the `external` block) AND to THIS residue class (route_when).
-	// A policy without the block, or one whose route_when omits this class, never escalates it — the
-	// mechanical opt-out lever (§7.5) and the per-policy cost dial (§3.2).
-	pe := def.External
-	// external.PolicyOptsIn is the policy half of the SAME predicate GET /v1/describe publishes as vendor_fallback.reachable (external/gate.go): the
-	// block is enabled and routes at least one class. RouteWhenAllows is then the per-class question the field does not ask.
-	if pe == nil || !external.PolicyOptsIn(pe.Enabled, pe.RouteWhen) || !external.RouteWhenAllows(pe.RouteWhen, class) {
 		return externalStageOutcome{}
 	}
 
@@ -235,7 +237,9 @@ func classifyResidue(v policy.Verdict, exhausted bool) (external.ResidueClass, b
 // open / vendor unknown → the outcome is returned UNCHANGED (settle the residue as-is, keep_residue).
 // The plaintext addr is the drainer's already-decrypted address (reused, never a new store).
 func (o *Orchestrator) EscalateExhausted(ctx context.Context, addr string, def *policy.Definition, out QueueOutcome, jobID, workItemID string) QueueOutcome {
-	if o.external == nil {
+	// A policy that opted out of the vendor (cold-email-no-vendor: no `external` block) has nothing to offer the fallback at the give-up point either:
+	// the outcome settles as the residue the pool left, untouched (runExternal would say the same; this returns before even classifying).
+	if o.external == nil || def.OptsOutOfVendor() {
 		return out
 	}
 	// Reconstruct the settled residue verdict from the Row (the drainer's out.Row is what it would

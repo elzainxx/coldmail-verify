@@ -1,6 +1,11 @@
 package policy
 
-import "github.com/coldmail-verify/control-plane/internal/layers"
+import (
+	"encoding/json"
+	"fmt"
+
+	"github.com/coldmail-verify/control-plane/internal/layers"
+)
 
 // ColdEmailKey/Version identify the one shipped Phase-1 policy (§7.3).
 const (
@@ -105,6 +110,43 @@ const ColdEmailDefinitionJSON = `{
 // ColdEmailDefinition parses the shipped policy (a convenience for tests + bootstrap).
 func ColdEmailDefinition() (*Definition, error) {
 	return Parse(ColdEmailKey, ColdEmailVersion, []byte(ColdEmailDefinitionJSON))
+}
+
+// ColdEmailNoVendorKey/Version identify the SECOND served policy: the default policy's twin WITHOUT the `external` block (the per-user vendor opt-out,
+// ADR-0024). The version is the default's version on purpose and by construction: the twin is DERIVED from ColdEmailDefinitionJSON, so the two are one
+// policy in two forms and a change to the default's data is a version bump of both (policies are immutable, §4.6: editing one is a new version row; there
+// is no way to bump one and forget the other because there is only one constant to edit). The key is the default's plus "-no-vendor", so a log line, a
+// result's `meta.policy` and a job row say plainly which form ran.
+const (
+	ColdEmailNoVendorKey     = ColdEmailKey + "-no-vendor"
+	ColdEmailNoVendorVersion = ColdEmailVersion
+)
+
+// ColdEmailNoVendorDefinitionJSON is the twin's data: ColdEmailDefinitionJSON with exactly one top-level key removed, `external`, and nothing else
+// touched (`order` keeps its `external` entry and `gates` keep their `external:*` rows: no cheap layer by that name exists, so the engine never runs one,
+// and keeping them means the two policies differ in the one block that matters, not in a second place a reader would have to compare). A policy
+// without the block never runs the external layer (the mechanical privacy opt-out, §7.5/OQ-P6-6): not one address under it reaches the vendor,
+// whatever the operator's vendor switches say. The result is compact JSON with sorted keys, so it is the same bytes on every call (the policies table
+// is immutable per (key, version)).
+func ColdEmailNoVendorDefinitionJSON() ([]byte, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(ColdEmailDefinitionJSON), &m); err != nil {
+		return nil, fmt.Errorf("policy: the default definition does not parse: %w", err)
+	}
+	if _, ok := m["external"]; !ok {
+		return nil, fmt.Errorf("policy: the default definition has no external block to remove (the twin would be identical to it)")
+	}
+	delete(m, "external")
+	return json.Marshal(m)
+}
+
+// ColdEmailNoVendorDefinition parses the twin. Its External is nil, which is the whole difference.
+func ColdEmailNoVendorDefinition() (*Definition, error) {
+	raw, err := ColdEmailNoVendorDefinitionJSON()
+	if err != nil {
+		return nil, err
+	}
+	return Parse(ColdEmailNoVendorKey, ColdEmailNoVendorVersion, raw)
 }
 
 // LayerSet maps layer IDs → the built-in layer implementations, for the engine's `order`

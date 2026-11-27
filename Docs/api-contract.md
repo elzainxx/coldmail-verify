@@ -44,7 +44,7 @@ Every route this module serves. `{id}` is a ServeMux wildcard.
 | `GET` | `/v1/jobs/{id}` | per-caller key **required** (PN-13) | Job progress counts **over input rows** (`pending` reaches 0 when complete), the job's **`totals`** (below, `cancelled` included) and `cancel_requested`, from one consistent read, scoped to the owning caller (D1 tenancy). `{id}` must be a UUID (else 400) |
 | `GET` | `/v1/jobs/{id}/results` | per-caller key **required** (PN-13) | One result per input row that has an outcome, **ordered by `ordinal`**, cursor-paginated (cursor = the last row returned); each is the `/v1/verify` object plus `ordinal` and `item_id`; a row cancelled before its check began is served with status `cancelled` and no verdict (below). **Stable once `complete` is true** (below). `{id}` must be a UUID (else 400) |
 | `POST` | `/v1/jobs/{id}/cancel` | per-caller key **required** (PN-13) | Cancel a bulk job (below, "Cancelling a job"): every row not yet claimed becomes `cancelled` (free, no verdict); rows already leased or in flight finish and settle. **Idempotent**: a repeat, and a cancel of a job that had already finished, are `200` no-ops that say so (`cancel_outcome`). Scoped to the owning caller exactly like the two reads above (another caller's job is the same `404` as an absent one). `{id}` must be a UUID (else 400). No body |
-| `GET` | `/v1/describe` | per-caller key **required** | The module's self-description in the shape family of modules 2 and 3 (below): routes, schemas, vocabularies read from the code's own constants, error codes, and whether a vendor answer can happen now (`vendor_fallback.reachable`) |
+| `GET` | `/v1/describe` | per-caller key **required** | The module's self-description in the shape family of modules 2 and 3 (below): routes, schemas, vocabularies read from the code's own constants, error codes, whether a vendor answer can happen now (`vendor_fallback.reachable`) and the key of the policy that opts a job out of the vendor (`vendor_fallback.opt_out_policy`) |
 | `GET` | `/healthz` | none | Liveness: the process is up. Additive `at` timestamp (item 10) |
 | `GET` | `/readyz` | none | Readiness with secret PRESENCE only, never values. 503 `not_ready` unless `pepper`, `db` and (once declared) `queue` are all true; a not-ready queue adds `reasons` (below) |
 
@@ -59,6 +59,29 @@ address is several malformed rows, never a duplicate. Identical addresses **with
 result; **nothing is deduplicated across jobs or tenants**. Read results after `complete` is `true`. The whole contract, with
 examples, is [`bulk-item-identity.md`](bulk-item-identity.md); the pagination property is held by a walk over several page sizes
 that must return every ordinal exactly once, with paired controls (a look-ahead cursor, an unsorted listing).
+
+### Policies: the `policy` field and the vendor opt-out (ADR-0024)
+
+`POST /v1/verify` and `POST /v1/verify/bulk` take an optional `policy`. The module serves **two** names, and any other is refused exactly as it always was
+(`400 validation_failed`, `details: [{"field":"policy","issue":"not_found"}]`; nothing is created):
+
+| `policy` | Governs | Reaches the paid vendor? |
+|---|---|---|
+| omitted, or `"cold-email"` | the default policy (`policy_version` 1) | only when every vendor switch is on **and** the residue class is one the policy routes (`vendor_fallback.reachable`) |
+| `"cold-email-no-vendor"` | the default's **twin without the `external` block** (same version, same layers, gates and thresholds: the verdict differs only by the absent vendor stage) | **never**, whatever the vendor switches say: not one address of the job reaches the vendor, no vendor key is read for it, no vendor request is made |
+
+The key of the second policy is published in `GET /v1/describe` as `vendor_fallback.opt_out_policy`, so a platform reads it rather than copying it. A module that does not
+serve the second policy (its record could not be written at boot) publishes no such key **and refuses the name**: asking for the opt-out then fails, it never silently
+runs under the vendor-capable policy. Every result and LOG row carries the governing policy in `meta.policy` / `meta.policy_version`.
+
+**Identity.** The effective policy key is part of the canonical request of an idempotent bulk create (below) and of each work item's dedup key: the same list under the two
+policies is two jobs, and the same `Idempotency-Key` with the other policy is `409 idempotency_key_reused`, never a replay of the other's job.
+
+**The cache is shared, and the rule is stated.** The verdict cache is keyed `(email_hash, config_fingerprint)`, not by policy. (1) A vendor-derived entry (`reason`
+`external_verified`) **may answer an opted-out job**: nothing is sent to the vendor for that job, the answer is a value that already exists, and the result says
+`from_cache: true` under the opt-out policy. (2) An opted-out job **never writes** the residue it left un-rented (`catch_all`, `provider_no_smtp`): the next
+vendor-policy job would otherwise be answered from it and never reach the vendor stage. Every other verdict is the same under both policies and is cached as ever.
+Held by `TestOptOutPolicy_*` in `internal/orchestrator`, `internal/queue`, `internal/api` and `cmd/control-plane` (below).
 
 ### Idempotent bulk create: `Idempotency-Key` (partial Tier 4, owner rulings OD-6 / OD-8; migration 0019)
 
@@ -79,7 +102,7 @@ idempotency (proved byte for byte by `TestBulkIdempotency_NoHeaderIsTodaysBehavi
 | A keyed job is created atomically | the job, its rows, the malformed rows' LOG rows **and its work items** commit in ONE transaction, so a repeat can never meet a half-made job. (An unkeyed job is still written in two steps, as before.) |
 
 **What "the same request" means (the canonical request).** After JSON decoding and norm/v1: the **effective policy** (an omitted
-`policy` and `"cold-email"` are one), the `caller_ref`, the owner (from the key), the number of rows and, per row in order, its
+`policy` and `"cold-email"` are one; `"cold-email-no-vendor"` is another, so the same list under the two is two requests: [Policies](#policies-the-policy-field-and-the-vendor-opt-out-adr-0024)), the `caller_ref`, the owner (from the key), the number of rows and, per row in order, its
 `item_id` and its **normalised** address. So whitespace and key order of the JSON, and the case or surrounding spaces of an address,
 do not matter; a different address, a different or missing label, a different order, one more or fewer row, a different
 `caller_ref`, or the `addresses` shape against the `items` shape, make it **another request** (409). A **malformed** row is identified
@@ -238,7 +261,6 @@ A results `cursor` that is not one this service issued was already, and stays, `
 ### `GET /v1/describe` (partial Tier 4)
 
 Authenticated like the bulk and job routes (a **per-caller key**; the legacy static token is refused, 401). It reads no database and serves no secret (the one thing it reads from outside the configuration is the PRESENCE of the vendor key variable, for `vendor_fallback`, below). The body is in the shape family of modules 2 and 3:
-secret. The body is in the shape family of modules 2 and 3:
 
 | Key | Content |
 |---|---|
@@ -249,7 +271,7 @@ secret. The body is in the shape family of modules 2 and 3:
 | `vocabularies{}` | `{name: {source: "module_constant", values[], fields[]}}` for `status`, `reason`, `recommendation`, `failure_origin`, `smtp_skipped_reason`, `job_status`, `submit_status`, `detail_issue` and, since 0020, `non_verdict_status` (`cancelled`), `non_verdict_reason` (`cancelled_by_caller`) and `cancel_outcome` (`cancelled`, `already_cancelled`, `already_complete`). The first eight are unchanged: `status` and `reason` are what the LOG stores and stay the verdict vocabularies, and the words of a cancelled row live in the two `non_verdict_*` ones (`internal/vocab/cancel.go`). **Every value list is built from the code's own constants** (`internal/vocab`, the issue slugs of `errors.go`), never retyped; `TestDescribe_VocabulariesAndErrorCodesEqualTheCodesOwn` compares the endpoint with them and has a paired control (a value removed from the describe source turns it red). The node lifecycle (`provisioning`/`active`/…) is deliberately **not** published: it never appears in a response, and the two-vocabulary rule keeps mechanics out of the caller's view |
 | `error_codes[]` | `[{code, http_status}]` sorted by status then code, **derived from `codeStatus`**, the map the error serializer resolves a status from, so it can neither omit an emittable code nor invent one. The fixed message is not published |
 | `idempotency` | the contract above in machine form: the header, its pattern, the scope, the replay response header and the code a reused key answers with |
-| `vendor_fallback` | **additive** (0020, owner ruling C3): `{"reachable": <bool>}`. Can an answer from the external vendor (ZeroBounce) happen **now**? See below |
+| `vendor_fallback` | **additive** (0020, owner ruling C3): `{"reachable": <bool>}`, and **additive again** (ADR-0024): `{"reachable": <bool>, "opt_out_policy": "<policy key>"}`. Can an answer from the external vendor (ZeroBounce) happen **now**, and which policy key opts a job out of it? See below |
 
 **`vendor_fallback.reachable`.** `true` only when **every switch the external-fallback stage itself requires is on at this moment**: the
 fallback rung (`TM_FALLBACK_MODE=enabled`; `off` is the global-fallback-kill and forces `false` over everything else), the DPA confirmation
@@ -266,6 +288,14 @@ used against the cap or an open circuit breaker, and nothing about whether a par
 caller deciding whether a job should reserve the vendor's price at preview and confirm needs, never a promise that a vendor answer will happen.
 Held by `TestDescribeVendorFallback_*` (every switch off alone is `false`, all on is `true`, the same server flips when the environment does, no
 secret in the body, no other top-level key of `describe` changed).
+
+**`vendor_fallback.opt_out_policy`** (ADR-0024; **additive**: `reachable` and every key above keep their meaning). The key of the second served policy,
+`"cold-email-no-vendor"`: the policy a platform names in a job's `policy` to opt that job out of the vendor (see "Policies" above). It is present **exactly when the
+module serves that policy and whatever `reachable` says**: with the fallback switched off, with the cap at 0, with the global-fallback-kill pulled, the key is there, so the platform can
+read it at any time and need not wait for the vendor to become reachable. A job under it cannot reach the vendor even when `reachable` is `true`. It is a policy NAME (the string
+a result carries in `meta.policy`), never a key, a switch or a reason (PROJECT_RULES §3). Held by `TestOptOutPolicy_DescribeCarriesTheKey` (present with the vendor reachable,
+never switched on, killed and capped at 0; absent when the module serves no second policy; the published key is servable and is the one results carry) and
+`TestDescribeVendorFallback_RevealsNothingAndChangesNothingElse` (the object is exactly `{reachable, opt_out_policy}`).
 
 The body holds no secret (`TestDescribe_HoldsNoSecret` wires run-time-generated canaries for every secret the server holds and scans the
 body, with a control that finds a planted one).

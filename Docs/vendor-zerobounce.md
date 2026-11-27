@@ -86,6 +86,17 @@ call-time switches over the real stage with the mock vendor, each row's outcome 
 What it does **not** say: today's spend already used, an open breaker, or whether a given address is a residue; kill-switch Rung 4 (a paused drainer) is
 reported by `processing_paused`, not here.
 
+### 2b. A job can opt out: the second served policy (ADR-0024)
+
+Every switch above is the **operator's** and is global. A customer's opt-out is per job and is **not a switch**: the module serves a second policy, `cold-email-no-vendor`
+(the default's twin without the `external` block), and a job created under it cannot reach the vendor whatever the switches above say. The policy is asked first by the
+stage (`runExternal` returns before it reads the wiring, the vendor's name, the spend facts or the budget; the drainer's give-up path returns before it classifies), so for
+such a job the stand-in's request counter stays at zero with every switch on: `TestVendorGate_TheOptOutPolicyNeverCallsTheRealStandIn` (the real wiring, the real adapter,
+the stand-in, three paths, each beside the default policy making exactly one request) and `TestOptOutPolicy_TheVendorIsNeverTouched_PairedWithTheVendorPolicy` (a vendor that
+counts every method touched, and a store that counts every spend read). `vendor_fallback.reachable` describes the **default** policy; the opt-out policy's key is published
+beside it as `vendor_fallback.opt_out_policy`, whatever `reachable` says. The cache rule (a vendor-derived entry may answer an opted-out job; an opted-out job never writes the
+un-rented residue) is in [`api-contract.md`](api-contract.md) "Policies" and the ADR.
+
 ---
 
 ## 3. Dials
