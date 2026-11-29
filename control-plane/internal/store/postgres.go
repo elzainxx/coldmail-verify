@@ -836,8 +836,35 @@ RETURNING id`
 // RecordJob (the job, its input rows and the LOG rows of its malformed rows, in one transaction) is in
 // postgres_jobs.go, with the statement builders it is made of.
 
+// dequeueReadySQL is the claim, as ONE statement. THE SHAPE IS THE POINT (ADR-0025, "the claim's shape"): the rows to lease are chosen and locked ONCE, in a
+// MATERIALIZED common table expression, and the UPDATE joins to that fixed list. It used to read `UPDATE ... WHERE id IN (SELECT ... ORDER BY ... FOR UPDATE
+// SKIP LOCKED LIMIT n)`, and with no usable statistics on the table (a bulk load that autovacuum has not analysed yet, which is exactly what a 100,000-row job is)
+// the planner turned that into a nested-loop semi join that RE-EXECUTES the subquery for every row of the outer scan: about 100,000 executions of
+// Limit / LockRows, each locking more rows, for tens of seconds, while the transaction held every lock it had taken. A MATERIALIZED CTE is evaluated once
+// whatever plan the planner chooses for the join around it, because the join reads the stored result: the statement is correct and fast with or without
+// statistics. (Postgres 12 added the keyword.)
+//
+// Every predicate of the old statement is kept: the status filter (in the CTE that locks and again on the UPDATE, re-checked on the locked row version), not_before,
+// the job-level cancel exclusion (`NOT EXISTS ... cancelled_at IS NOT NULL`, in the same statement as the lease), the ORDER BY that spreads the claim across
+// domains, SKIP LOCKED and the LIMIT. The returned rows are in no guaranteed order, as before.
+const dequeueReadySQL = `
+WITH picked AS MATERIALIZED (
+  SELECT w.id FROM verify.work_items w
+  WHERE w.status IN ('ready','waiting_retry') AND w.not_before <= $3
+    AND NOT EXISTS (SELECT 1 FROM verify.jobs j WHERE j.id = w.job_id AND j.cancelled_at IS NOT NULL)
+  ORDER BY w.domain, w.not_before
+  FOR UPDATE OF w SKIP LOCKED
+  LIMIT $1
+)
+UPDATE verify.work_items w SET status='in_flight', locked_by=$2, locked_at=$3
+FROM picked
+WHERE w.id = picked.id AND w.status IN ('ready','waiting_retry')
+RETURNING w.id, w.idempotency_key, COALESCE(w.job_id::text,''), w.domain, w.email_hash, w.policy_key,
+          w.policy_version, w.config_fingerprint, w.status, w.attempt, w.not_before, w.addr_ciphertext,
+          w.created_at`
+
 // DequeueReady leases up to `limit` ready items with FOR UPDATE SKIP LOCKED in group-by-domain
-// order (§6.2). The inner SELECT locks the chosen rows; the outer UPDATE stamps the lease. ORDER
+// order (§6.2). The CTE locks the chosen rows (once: see dequeueReadySQL); the UPDATE stamps the lease. ORDER
 // BY domain, not_before spreads across domains (a domain's items cluster, so distinct domains
 // interleave) while draining the oldest-due first within a domain.
 //
@@ -845,31 +872,18 @@ RETURNING id`
 // cancel and a claim can hand one out after the cancel committed:
 //
 //   - its own status: a cancel moves every ready / waiting_retry item of the job to `cancelled`, and the predicate `status IN ('ready','waiting_retry')`
-//     (in the inner SELECT that locks the rows AND repeated on the UPDATE that leases them) cannot match it;
-//   - its job: `NOT EXISTS (... jobs ... cancelled_at IS NOT NULL)` in the inner SELECT, so an item that is somehow still ready or waiting_retry in a
+//     (in the CTE that locks the rows AND repeated on the UPDATE that leases them) cannot match it;
+//   - its job: `NOT EXISTS (... jobs ... cancelled_at IS NOT NULL)` in the CTE, so an item that is somehow still ready or waiting_retry in a
 //     cancelled job (it must not exist by the protocol; this is the belt) is never leased either.
 //
 // A claim whose snapshot predates the cancel's commit and that races it for an item's row lock either takes the lock first (the item is leased
 // BEFORE the cancel committed: the cancel then skips it, it is "in flight", and the drainer's gate stops it before a probe if the cancel has committed
-// by then) or finds the row already `cancelled` once the cancel releases it (the inner predicate is re-checked on the locked row version).
+// by then) or finds the row already `cancelled` once the cancel releases it (the CTE's predicate is re-checked on the locked row version).
 func (p *PG) DequeueReady(ctx context.Context, workerID string, limit int, now time.Time) ([]WorkItemRow, error) {
 	if limit <= 0 {
 		limit = 10
 	}
-	const q = `
-UPDATE verify.work_items SET status='in_flight', locked_by=$2, locked_at=$3
-WHERE id IN (
-  SELECT w.id FROM verify.work_items w
-  WHERE w.status IN ('ready','waiting_retry') AND w.not_before <= $3
-    AND NOT EXISTS (SELECT 1 FROM verify.jobs j WHERE j.id = w.job_id AND j.cancelled_at IS NOT NULL)
-  ORDER BY w.domain, w.not_before
-  FOR UPDATE OF w SKIP LOCKED
-  LIMIT $1
-) AND status IN ('ready','waiting_retry')
-RETURNING id, idempotency_key, COALESCE(job_id::text,''), domain, email_hash, policy_key,
-          policy_version, config_fingerprint, status, attempt, not_before, addr_ciphertext,
-          created_at`
-	rows, err := p.pool.Query(ctx, q, limit, workerID, now.UTC())
+	rows, err := p.pool.Query(ctx, dequeueReadySQL, limit, workerID, now.UTC())
 	if err != nil {
 		return nil, fmt.Errorf("store: dequeue: %w", err)
 	}

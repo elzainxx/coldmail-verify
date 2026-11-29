@@ -1,6 +1,6 @@
 # ADR-0025 — The cancel sweep is bounded: `cancelled_at` first, then the unclaimed rows in chunks (`remaining`, `TM_CANCEL_SWEEP_BUDGET_MS`)
 
-- **Status:** ACCEPTED (2026-11-29) — Phase 8 chunk A1, on a finding of the platform.
+- **Status:** ACCEPTED (2026-11-29) — Phase 8 chunk A1, on a finding of the platform. **AMENDED 2026-11-29 (round 2):** the claim statement and the sweep chunk are `MATERIALIZED` CTEs, see "Amendment: the claim's shape" below.
 - **Kind:** additive behaviour change and one additive response key. **No door is reopened.** Door 1 gains one key (`remaining`) on the cancel answer and nothing else;
   Door 2 (the LOG) is not touched; Door 3 is unchanged (a swept row's plaintext is still purged in the statement that cancels it); Door 4 gains no word; Door 5 is untouched.
   No migration: no table, column, index, grant or constraint changes.
@@ -8,7 +8,7 @@
 - **Amends:** [ADR-0023](ADR-0023-cancel-a-bulk-job-and-vendor-reachability.md) (the cancel is no longer one transaction; every guarantee that ADR states is kept, see "What does not change").
 - **Governs:** `control-plane/internal/store` (`postgres_cancel.go`: `CancelJob`, `markCancelled`, `sweepJob`, `SweepCancelledJobs`, `SetCancelSweep`; `cancel_maintenance.go`;
   `mem_cancel.go`; `JobSnapshot.Unswept` and `statusSnapshotSQL`) · `internal/api` (`handleJobCancel`, `describe.go`) · `internal/config` (`TM_CANCEL_SWEEP_BUDGET_MS`) ·
-  `cmd/control-plane` (`startCancelSweepMaintenance`).
+  `cmd/control-plane` (`startCancelSweepMaintenance`) · and, since the amendment, the claim statement `dequeueReadySQL` (`DequeueReady`, `postgres.go`).
 
 ---
 
@@ -36,7 +36,7 @@ the sweep faster, it makes **no amount of slowness able to erase progress**. The
 measurement.
 
 Also read for this finding, and found sound: the results listing is a keyset walk on the primary key `(job_id, ordinal)` (the cursor is an ordinal, not an offset), so a
-page costs the same wherever it is in the job; the claim (`DequeueReady`) uses `SKIP LOCKED` and does not queue behind a sweep. One read is linear in the size of the job
+page costs the same wherever it is in the job. (The claim, `DequeueReady`, was first judged sound because it uses `SKIP LOCKED`; that was wrong about its SHAPE, see the amendment.) One read is linear in the size of the job
 and was **not changed**: `GET /v1/jobs/{id}` counts the job's rows (`job_rows` joined to `work_items`) on every call, so its cost grows with the job; the new test logs
 its duration for a 100,000-row job.
 
@@ -45,9 +45,9 @@ its duration for a 100,000-row job.
 1. **`cancelled_at` is committed first, in a short transaction of its own.** The job row is locked `FOR UPDATE`, `cancelled_at` is read and, for the first cancel of an
    unfinished job, set; the transaction commits and the lock is released. The outcome (`cancelled` / `already_cancelled` / `already_complete`) is decided here exactly as
    before. A **repeat** does not even take the lock (`cancelled_at` is written once and never cleared, so a plain read says "already cancelled").
-2. **Then the unclaimed rows are swept in chunks**, each chunk **one statement and so its own transaction**: `UPDATE verify.work_items SET status = 'cancelled', … WHERE id IN
-   (SELECT … WHERE job_id = $1 AND status IN ('ready','waiting_retry') FOR UPDATE OF w SKIP LOCKED LIMIT n) AND status IN ('ready','waiting_retry')`. It has the shape of the
-   claim itself, takes **no lock on the job row**, and never queues behind the drainer (`SKIP LOCKED`). The chunk is **5,000 rows** (a constant, `DefaultCancelSweepChunk`: it
+2. **Then the unclaimed rows are swept in chunks**, each chunk **one statement and so its own transaction**: `WITH picked AS MATERIALIZED (SELECT
+   w.id … WHERE job_id = $1 AND status IN ('ready','waiting_retry') FOR UPDATE OF w SKIP LOCKED LIMIT n) UPDATE verify.work_items w SET status = 'cancelled', … FROM picked WHERE
+   w.id = picked.id AND w.status IN ('ready','waiting_retry')` (the `MATERIALIZED` is the amendment below). It has the shape of the claim itself, takes **no lock on the job row**, and never queues behind the drainer (`SKIP LOCKED`). The chunk is **5,000 rows** (a constant, `DefaultCancelSweepChunk`: it
    bounds one statement's footprint, it is not an operator dial). A call **always runs at least one chunk** and keeps going while the next chunk is expected to fit in the
    time budget (judged from the duration of the last chunk), so every call makes progress and answers within the budget plus the error of that estimate.
 3. **The time budget is a dial: `TM_CANCEL_SWEEP_BUDGET_MS`, default 8000, accepted 100..30000.** It is deliberately below the platform's 15 s per attempt. It is also the
@@ -79,6 +79,61 @@ its duration for a 100,000-row job.
   after the cancel, the same `404` for a foreign job as for an absent one, `400` for a non-UUID id. `complete` becomes `true` when every row is final, so a job whose sweep is
   unfinished is **not complete** (its unclaimed rows are non-terminal): the platform's "repeat until complete" is exactly the right loop. The arithmetic
   `submitted = settled + cancelled + pending` holds in every answer, including the half-swept ones.
+
+## Amendment: the claim's shape (round 2, the platform's 100,000-row proof)
+
+**The finding.** The platform ran a 100,000-row job through the whole stack against the build with the bounded sweep. The sweep worked (93,803 rows in 1.9 s) and **the job still
+never ended**: nothing was ever settled. The database diagnostics named the cause in the drainer's **claim**, not in the cancel: `DequeueReady`'s single statement,
+`UPDATE verify.work_items SET status='in_flight', … WHERE id IN (SELECT w.id … ORDER BY w.domain, w.not_before FOR UPDATE OF w SKIP LOCKED LIMIT $1) AND status IN (…)`, was
+`active` in ONE transaction for 29 s at the start and for 49 s twenty seconds later, holding row locks on about 6,000 rows, so the sweep (which skips locked rows) could never
+take them and no claim ever finished. The table had been bulk-loaded seconds earlier and had **no statistics** (`last_analyze` never, `last_autoanalyze` before the data,
+`n_mod_since_analyze` 100,080). The plan of the statement at that moment was a **nested-loop semi join** whose inner side was the subquery's `Limit → LockRows`, re-executed
+**once per row of the outer scan**.
+
+**The cause.** `IN (SELECT … LIMIT n … FOR UPDATE SKIP LOCKED)` leaves it to the planner to decide how the subquery is joined, and with default selectivities (what a table without
+statistics gets) a nested loop looks free: the subquery is re-run for every one of the 100,000 outer rows. Each re-run skips the rows this very statement has already updated and locks
+ten more, so the statement is **quadratic** and also **leases far more than `n` rows** (it keeps updating rows as the outer scan matches them). This is the classic hazard of that shape;
+it only shows after a big bulk insert and before autoanalyze, which is exactly a job of 100,000 rows. It also explains why a big verification job never drained normally, and very likely
+the long "cancelling" seen before the bounded sweep: the claim was holding the rows.
+
+**The decision.** The rows to claim are chosen **once**, whatever the statistics: a data-modifying statement over a `MATERIALIZED` common table expression.
+
+```sql
+-- OLD (removed)
+UPDATE verify.work_items SET status='in_flight', locked_by=$2, locked_at=$3
+WHERE id IN (SELECT w.id FROM verify.work_items w
+             WHERE w.status IN ('ready','waiting_retry') AND w.not_before <= $3
+               AND NOT EXISTS (SELECT 1 FROM verify.jobs j WHERE j.id = w.job_id AND j.cancelled_at IS NOT NULL)
+             ORDER BY w.domain, w.not_before FOR UPDATE OF w SKIP LOCKED LIMIT $1)
+  AND status IN ('ready','waiting_retry')
+RETURNING id, …
+
+-- NEW (dequeueReadySQL)
+WITH picked AS MATERIALIZED (
+  SELECT w.id FROM verify.work_items w
+  WHERE w.status IN ('ready','waiting_retry') AND w.not_before <= $3
+    AND NOT EXISTS (SELECT 1 FROM verify.jobs j WHERE j.id = w.job_id AND j.cancelled_at IS NOT NULL)
+  ORDER BY w.domain, w.not_before FOR UPDATE OF w SKIP LOCKED LIMIT $1)
+UPDATE verify.work_items w SET status='in_flight', locked_by=$2, locked_at=$3
+FROM picked WHERE w.id = picked.id AND w.status IN ('ready','waiting_retry')
+RETURNING w.id, …
+```
+
+A `MATERIALIZED` CTE is computed once and stored; the join reads the stored list, so no join order, no statistics and no plan can make the `LockRows` node run more than once. Every
+predicate and guarantee of the old statement is kept: the status filter in the CTE and again on the `UPDATE` (re-checked on the locked row version), `not_before`, **the job-level cancel
+exclusion in the same statement that leases** (ADR-0023), the `ORDER BY` that spreads a batch across domains, `SKIP LOCKED` and the `LIMIT`. The sweep chunk (`cancelSweepChunkSQL`) has
+the same shape for the same reason. **Postgres 12 or later is required** (the keyword); the supported database is 16 and the managed ones are 15.
+
+**The audit.** Every statement of the module that locks or updates rows was read for `IN (SELECT … LIMIT … FOR UPDATE)` / `= ANY(SELECT … LIMIT)`. Two had it, the claim and the sweep chunk, and
+both are fixed. The rest do not have the hazard, each for a stated reason: the requeue and the settle are single-row compare-and-sets by primary key; the lease reclaim is one `UPDATE … WHERE
+status = 'in_flight' AND locked_at < $1` with no subquery; the release gate (`ReleaseCancelledWorkItem`) joins `jobs` by primary key for one row; the fold's lock query
+(`foldRequeuedIntoCancelled`) has an `IN (SELECT w.job_id … w.id = ANY($1))` with no `LIMIT` and no locking in the subquery (its re-execution would be one primary-key lookup per listed id,
+a handful); the job-row lock of the cancel and the `SELECT … FOR UPDATE` of the rate budget and the operator API lock one row by key; the maintenance sweep's list of jobs
+(`cancelledJobsWithWorkSQL`) is a plain `SELECT … EXISTS … ORDER BY … LIMIT` that locks nothing (its worst case under bad statistics is a slow read, not a lock held); the flywheel's
+statements are keyed updates and ordered reads. Nothing else changed.
+
+**What this does not claim.** It does not claim the old statement is slow on every database: the plan depends on the statistics the planner has. It claims the property that matters:
+**with the new statement the rows are chosen once, so no plan can make the claim quadratic.**
 
 ## Alternatives considered
 
@@ -120,6 +175,16 @@ its duration for a 100,000-row job.
     committed chunks**, and repeats converge.
   - `TestPGCancel_Control_TheSingleStatementSweepLosesEverythingWhenTheRequestTimesOut`: the **paired control**. The old algorithm, replayed in the test under the same slowness
     and a request deadline, keeps nothing: no cancelled row and not even `cancelled_at`. That is the incident reproduced, and it shows the slow-stack test can fail.
+  - **the claim's shape (the amendment):** `store.TestPGClaim_ChosenOnce_OnATableWithNoStatistics_AndNeverBlocksNorIsBlockedByTheCancelSweep` builds the condition (a job of 100,000
+    rows inserted with set-based statements into a table with **autovacuum off and no statistic**, checked in the catalogue) and holds: the claim of 10 rows returns exactly 10 in under
+    2 s and leaves exactly 10 in flight; the claim's and the sweep chunk's `LockRows` node runs **once** in `EXPLAIN (ANALYZE)`, under the planner's own plan and with it made to
+    prefer nested loops; a claim loop running during a cancel sweep neither blocks it nor is blocked (each call in seconds; afterwards nothing is ready except what is leased); the
+    rows in flight settle and the job is complete within 30 s with every row accounted for. Its **paired control**
+    `TestPGClaim_Control_TheOldStatementShapeReExecutesItsSubquery` runs the old statement text (kept in the test) under `statement_timeout = '15s'` with the planner made to prefer
+    nested loops (`enable_hashjoin`, `enable_mergejoin`, `enable_hashagg`, `enable_sort` and `enable_material` off, local to its transaction, so the bad plan does not depend on what
+    the planner would choose on that runner) and **expects it to be cancelled by the timeout**, or, on a machine fast enough to finish, to show `LockRows` executed more than once;
+    it fails, printing the plan, if it does neither. **These two could not be run where they were written; the runner is their first run, and the control is the part most likely to need
+    adjusting** (if the old statement finishes with `LockRows` once, the fixture did not reproduce the plan and the control says so).
   - the last subtest of `TestPGCancel_StoreSuite` (the same suite the in-memory store meets), `store.TestRuntimeAsVerifyApp/cancel_sweep_bounded` (the new statements as the runtime
     login) and `TestBuildAPI_StartsCancelSweepMaintenance` (the loop is really started, and sweeps only cancelled jobs).
 - **Not proved by any of them:** a number for the production stack (the figures logged are the runner's, and the slow-stack test fixes its per-row cost by construction), the cancel

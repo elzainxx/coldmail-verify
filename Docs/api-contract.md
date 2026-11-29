@@ -279,6 +279,10 @@ complete with 100,000 cancelled, and the results walked in pages of 1,000 serve 
 paired control `TestPGCancel_Control_TheSingleStatementSweepLosesEverythingWhenTheRequestTimesOut` (the pre-0025 algorithm, under the same slowness and a deadline, keeps nothing).
 **The honest limit:** those three, `store.TestRuntimeAsVerifyApp/cancel_sweep_bounded` and `TestBuildAPI_StartsCancelSweepMaintenance` need a database and run only in CI; the
 figures they log are the CI runner's, not the production stack's, and the slow-stack test fixes its per-row cost by construction rather than measuring a disk.
+**A second finding, in the drainer's claim (ADR-0025, "Amendment: the claim's shape").** On a table with no statistics (a 100,000-row job seconds after its bulk insert) the claim's old
+`UPDATE … WHERE id IN (SELECT … LIMIT … FOR UPDATE SKIP LOCKED)` could run as a nested loop that re-executed the subquery per row, held thousands of row locks for tens of seconds and
+starved the sweep, so a big job never drained. The claim and the sweep chunk are now `MATERIALIZED` CTEs (the rows are chosen once, whatever the plan); `store.TestPGClaim_*` holds it
+over real Postgres on exactly that table, with a paired control that runs the old statement and must be cancelled by a 15 s timeout (CI only; not run where it was written).
 
 ### Job ids and the results cursor are validated, not guessed (close-out A3)
 

@@ -203,6 +203,18 @@ So the stranded batch is not recoverable until its lease is **one TTL old**, and
 slower than the TTL is reclaimed under a live holder, so keep the TTL above the real worst-case attempt time, and never below the
 deadline. **Every** stop that interrupts a batch leaves the rest of it leased, a graceful one included: on shutdown the drainer returns mid-batch and does not release its leases. The platform harness has proved the graceful case; a SIGKILL in the middle of a send is not covered by any test here.
 
+### 5.2a How the drainer claims work, and what a stuck claim looks like (ADR-0025, "the claim's shape")
+
+The drainer claims its batch with ONE statement: a `WITH picked AS MATERIALIZED (SELECT … ORDER BY domain, not_before FOR UPDATE OF w SKIP LOCKED LIMIT n) UPDATE
+verify.work_items … FROM picked …` (`DequeueReady`). The rows are chosen and locked **once** in that CTE, whatever the planner does with the join around it. It used to be
+`UPDATE … WHERE id IN (SELECT … LIMIT n FOR UPDATE SKIP LOCKED)`, which on a table with **no statistics** (a bulk load of a big job that autovacuum has not analysed yet) the
+planner could run as a nested loop that re-executes the subquery for every row of the table: one `UPDATE` that stayed `active` for tens of seconds, locked thousands of rows
+and leased far more than `n`, while everything that skips locked rows (the cancel sweep, the other claims) found nothing to take. **What to look for if a big job does not
+drain:** `SELECT now() - xact_start, state, left(query, 80) FROM pg_stat_activity WHERE query ILIKE '%verify.work_items%in_flight%'` shows the claim for **seconds**, never
+for tens of seconds; the statement text begins with `WITH picked AS MATERIALIZED`; and `SELECT count(*) FROM verify.work_items WHERE status = 'in_flight'` is a few multiples of
+`TM_QUEUE_DRAIN_BATCH_SIZE`, never thousands. A claim older than a minute with a statement that begins `UPDATE verify.work_items SET status='in_flight' … WHERE id IN (` is the
+old build. Running `ANALYZE verify.work_items` after a very large submission is harmless but is no longer needed for correctness.
+
 ### 5.3 A caller cancelled a job (owner ruling C2, migration `0020`)
 
 `POST /v1/jobs/{id}/cancel` ([`api-contract.md`](api-contract.md) "Cancelling a job") is the caller's, not yours, but you will see its effects. What to expect, and what to check:

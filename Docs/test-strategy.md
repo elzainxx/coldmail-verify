@@ -125,7 +125,10 @@ Per PROJECT_RULES.md §7, every change runs (see [`../.github/workflows/ci.yml`]
    handler with the platform's 15 s request timeout: at natural speed (bounds: one call under 12 s, convergence under 60 s, every
    results page under 3 s, every duration logged), on a stack made slow on purpose by a trigger that exists only in the test's
    scratch database (a call cut off mid-sweep keeps its chunks), and its paired control (the pre-0025 single-statement sweep under the
-   same slowness and a deadline keeps nothing). They take about a minute in all, and the execution gate below runs the suite a second
+   same slowness and a deadline keeps nothing). `internal/store/claim_shape_pg_test.go` (ADR-0025 amendment) holds the drainer's claim on a 100,000-row table with autovacuum
+   OFF and no statistic (the state seconds after a bulk submit): exactly 10 rows claimed in under 2 s, the claim's and the sweep chunk's `LockRows` node run once in `EXPLAIN (ANALYZE)`,
+   a claim and a cancel sweep running together block neither the other, and the rows in flight settle to a complete job; its paired control runs the old statement text under
+   `statement_timeout = '15s'` with the planner made to prefer nested loops and must be cancelled (or show `LockRows` re-executed). They take about two minutes in all, and the execution gate below runs the suite a second
    time. There is no per-package test
    count to register: `check-test-execution.sh` derives every package's roster from `go test -list` and fails on any skip
 2. **every declared test actually EXECUTED** — a skip is a shortfall, not a pass; two-tiered so the

@@ -31,7 +31,7 @@ package store
 //     were in_flight in its snapshot), which is why the fold exists.
 //   - requeue/reclaim first: A waits for its commit, then the sweep, whose statements start after that, sees the returned item (ready / waiting_retry) and
 //     cancels it.
-//   - claim: needs no lock. A claim whose statement starts after A's commit finds no item of the job (the inner predicate checks the job's cancelled_at,
+//   - claim: needs no lock. A claim whose statement starts after A's commit finds no item of the job (the CTE predicate checks the job's cancelled_at,
 //     and a swept item is no longer ready). A claim whose statement started BEFORE A's commit may lease an item whatever the sweep has done so far: it is
 //     then "in flight" (the cancel leaves it alone) and the gate stops it before a probe, because the gate is a statement that starts after the lease.
 //   - a chunk and a claim on the same row: both use FOR UPDATE SKIP LOCKED, so each skips what the other holds. A row the chunk skipped is either leased
@@ -82,18 +82,24 @@ func (p *PG) SetCancelSweep(budget time.Duration, chunk int) {
 
 // cancelSweepChunkSQL moves up to $3 not-yet-claimed work items of the job to `cancelled`: terminal, free (no verdict, no LOG row), plaintext purged (DR-4,
 // exactly as the settlement purges it), lease cleared. ready and waiting_retry are exactly the statuses a claim can lease; in_flight is deliberately not
-// matched (an item already leased finishes and settles). The rows are chosen and locked by the inner SELECT (SKIP LOCKED: a row a claim holds is left to it,
-// and the sweep never queues behind the drainer), the same shape as the claim itself (DequeueReady); the outer status predicate is re-checked on the locked
-// row version. One statement is one transaction: a chunk either commits whole or not at all.
+// matched (an item already leased finishes and settles). The rows are chosen and locked by the CTE (SKIP LOCKED: a row a claim holds is left to it, and the
+// sweep never queues behind the drainer), the same shape as the claim itself (dequeueReadySQL); the status predicate is re-checked on the locked row version by
+// the UPDATE. One statement is one transaction: a chunk either commits whole or not at all.
+//
+// THE CTE IS MATERIALIZED, ON PURPOSE. The first version of this statement was `UPDATE ... WHERE id IN (SELECT ... FOR UPDATE SKIP LOCKED LIMIT n)`, and a table
+// with no fresh statistics (a bulk load not yet analysed) makes the planner re-run that subquery once per outer row, quadratically, holding every lock it takes.
+// A MATERIALIZED CTE is evaluated once whatever the planner does around it (the claim is where this was found: see dequeueReadySQL and ADR-0025).
 const cancelSweepChunkSQL = `
-UPDATE verify.work_items
-SET status = 'cancelled', settled_at = now(), addr_ciphertext = NULL, locked_by = NULL, locked_at = NULL, last_reason = $2
-WHERE id IN (
+WITH picked AS MATERIALIZED (
   SELECT w.id FROM verify.work_items w
   WHERE w.job_id = $1 AND w.status IN ('ready', 'waiting_retry')
   FOR UPDATE OF w SKIP LOCKED
   LIMIT $3
-) AND status IN ('ready', 'waiting_retry')`
+)
+UPDATE verify.work_items w
+SET status = 'cancelled', settled_at = now(), addr_ciphertext = NULL, locked_by = NULL, locked_at = NULL, last_reason = $2
+FROM picked
+WHERE w.id = picked.id AND w.status IN ('ready', 'waiting_retry')`
 
 // cancelledJobsWithWorkSQL lists the cancelled jobs that still hold unclaimed work items, oldest cancel first. A job whose cancel is complete (every
 // unclaimed row swept) is not in it.
