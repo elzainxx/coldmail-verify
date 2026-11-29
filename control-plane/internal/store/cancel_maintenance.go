@@ -43,10 +43,22 @@ const (
 // NOT block serving) and then keeps passing until ctx is done: busyEvery after a pass that moved rows, idleEvery after one that moved none or failed. A failed
 // pass is logged and the loop continues: a transient database error must never take the control plane down, and the log line says what it costs.
 func RunCancelSweepMaintenance(ctx context.Context, sw CancelSweeper, budget, busyEvery, idleEvery time.Duration, logf func(format string, args ...any)) {
+	RunCancelSweepMaintenanceKicked(ctx, sw, nil, budget, busyEvery, idleEvery, logf)
+}
+
+// RunCancelSweepMaintenanceKicked is RunCancelSweepMaintenance with a wake-up: a receive on kick (a nil channel never fires) ends the wait at once. The store sends
+// one when a cancel call has left rows behind, so the sweep goes on between the caller's repeats instead of waiting out an idle cadence of thirty seconds.
+//
+// A pass that moved rows, or that took a second or more, logs ONE line with the numbers a runner needs (the same ones a cancel call logs): jobs swept, rows,
+// chunks, the slowest chunk, and where the pass's time went. It carries counts and durations only.
+func RunCancelSweepMaintenanceKicked(ctx context.Context, sw CancelSweeper, kick <-chan struct{}, budget, busyEvery, idleEvery time.Duration, logf func(format string, args ...any)) {
 	for {
+		began := time.Now()
 		pctx, cancel := context.WithTimeout(ctx, budget+cancelSweepPassMargin)
-		swept, err := sw.SweepCancelledJobs(pctx, budget)
+		tctx, tr := WithCancelTrace(pctx)
+		swept, err := sw.SweepCancelledJobs(tctx, budget)
 		cancel()
+		took := time.Since(began)
 		wait := idleEvery
 		switch {
 		case ctx.Err() != nil:
@@ -54,14 +66,21 @@ func RunCancelSweepMaintenance(ctx context.Context, sw CancelSweeper, budget, bu
 		case err != nil:
 			logf("cancel-sweep: maintenance pass FAILED (%v) — rows of cancelled jobs stay unclaimable and are swept by the next pass or by the next repeat of the cancel; retrying in %s", err, idleEvery)
 		case swept > 0:
-			logf("cancel-sweep: moved %d unclaimed row(s) of cancelled job(s) to cancelled", swept)
+			logf("cancel-sweep: moved %d unclaimed row(s) of cancelled job(s) to cancelled (pass: jobs=%d rows=%d chunks=%d slowest_chunk_ms=%d list_ms=%d sweep_ms=%d total_ms=%d budget_ms=%d workers=%d chunk_size=%d acquire_wait_ms=%d pool=%d/%d pool_waits=%d pool_wait_ms=%d)",
+				swept, tr.Jobs, tr.Rows, tr.Chunks, tr.SlowestChunkMS, tr.ListMS, tr.SweepMS, took.Milliseconds(), tr.BudgetMS, tr.Workers, tr.ChunkSize, tr.AcquireWaitMS,
+				tr.PoolAcquired, tr.PoolMax, tr.PoolWaits, tr.PoolWaitMS)
 			wait = busyEvery
+		case took >= time.Second:
+			logf("cancel-sweep: a pass that moved nothing took %dms (list_ms=%d sweep_ms=%d jobs=%d pool=%d/%d pool_waits=%d pool_wait_ms=%d)",
+				took.Milliseconds(), tr.ListMS, tr.SweepMS, tr.Jobs, tr.PoolAcquired, tr.PoolMax, tr.PoolWaits, tr.PoolWaitMS)
 		}
 		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			t.Stop()
 			return
+		case <-kick:
+			t.Stop()
 		case <-t.C:
 		}
 	}

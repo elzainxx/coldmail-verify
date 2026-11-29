@@ -181,3 +181,57 @@ func TestRunCancelSweepMaintenance_StopsPromptlyEvenInAWait(t *testing.T) {
 		t.Errorf("the loop took %s to stop", d)
 	}
 }
+
+// A kick ends the wait at once: the store sends one when a cancel call has left rows behind, so the sweep goes on between the caller's repeats. PAIRED CONTROL: the
+// same loop, with an hour's wait and no kick, makes exactly one pass.
+func TestRunCancelSweepMaintenanceKicked_AKickEndsTheWait(t *testing.T) {
+	kicked, quiet := newFakeSweeper(fakeSweep{}), newFakeSweeper(fakeSweep{})
+	kick := make(chan struct{}, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{}, 2)
+	go func() {
+		RunCancelSweepMaintenanceKicked(ctx, kicked, kick, time.Second, time.Hour, time.Hour, (&logSink{}).logf)
+		done <- struct{}{}
+	}()
+	go func() {
+		RunCancelSweepMaintenanceKicked(ctx, quiet, nil, time.Second, time.Hour, time.Hour, (&logSink{}).logf)
+		done <- struct{}{}
+	}()
+	<-kicked.first
+	<-quiet.first
+	kick <- struct{}{}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, _ := kicked.passes(); len(b) >= 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	<-done
+	<-done
+	if b, _ := kicked.passes(); len(b) != 2 {
+		t.Errorf("a kicked loop made %d pass(es), want 2 (the start pass and the kicked one)", len(b))
+	}
+	if b, _ := quiet.passes(); len(b) != 1 {
+		t.Errorf("control: an unkicked loop with an hour's wait made %d pass(es), want exactly the start pass", len(b))
+	}
+}
+
+// The pass line carries the numbers of the pass and no more: counts and durations (ADR-0025, "the numbers").
+func TestRunCancelSweepMaintenance_ThePassLineCarriesTheNumbers(t *testing.T) {
+	sink := &logSink{}
+	sw := newFakeSweeper(fakeSweep{swept: 12})
+	stop := run(t, sw, time.Second, time.Hour, time.Hour, sink)
+	<-sw.first
+	time.Sleep(50 * time.Millisecond)
+	stop()
+	out := sink.all()
+	for _, f := range []string{"moved 12 unclaimed row(s)", "jobs=", "rows=", "chunks=", "slowest_chunk_ms=", "list_ms=", "sweep_ms=", "total_ms=", "budget_ms=", "pool="} {
+		if !strings.Contains(out, f) {
+			t.Errorf("the pass line lacks %q: %s", f, out)
+		}
+	}
+}

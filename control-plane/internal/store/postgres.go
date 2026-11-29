@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -33,7 +34,17 @@ type PG struct {
 	// defaults; SetCancelSweep replaces them, and only at start-up (main) or before a test starts, never while the store is in use.
 	cancelBudget time.Duration
 	cancelChunk  int
+	// chunkHint is the chunk size the cancel sweeps last settled at (they shrink a chunk that took too long and grow one that was quick), shared by every sweep of this
+	// process so the next call starts where the last one learned to be. 0 = no history: start at cancelChunk.
+	chunkHint atomic.Int64
+	// kick wakes the cancel-sweep maintenance loop at once when a call leaves rows behind (capacity 1: a wake-up is a level, not a count). See CancelSweepKick.
+	kick chan struct{}
 }
+
+// poolFloor is the smallest pool OpenPG builds unless the DSN names a size itself (pool_max_conns). pgx's own default is the larger of 4 and the number of CPUs, so on
+// a two-CPU host the whole module (the drainer, the status reads of a big job, the cancel's chunks, the maintenance loops) shared FOUR connections, and a handful of
+// slow reads is enough to make everything else wait for one: the cancel's answer included. Twelve is far below a default Postgres's 100 connections.
+const poolFloor = 12
 
 // OpenPG connects a pool to the given DSN and pings it. The caller owns Close().
 //
@@ -52,7 +63,15 @@ type PG struct {
 // not needed in the message either way — the operator already knows what they configured, and the
 // failure they need is the reason, not the credential.
 func OpenPG(ctx context.Context, dsn string) (*PG, error) {
-	pool, err := pgxpool.New(ctx, dsn)
+	// pgxpool.New is ParseConfig followed by NewWithConfig; split so the pool can be sized (poolFloor). The errors are the same two, scrubbed the same way.
+	pcfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store: pgx pool: %w", scrubDSNError(err, dsn))
+	}
+	if pcfg.MaxConns < poolFloor && !strings.Contains(dsn, "pool_max_conns") {
+		pcfg.MaxConns = poolFloor
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, pcfg)
 	if err != nil {
 		return nil, fmt.Errorf("store: pgx pool: %w", scrubDSNError(err, dsn))
 	}
@@ -60,7 +79,7 @@ func OpenPG(ctx context.Context, dsn string) (*PG, error) {
 		pool.Close()
 		return nil, fmt.Errorf("store: ping: %w", scrubDSNError(err, dsn))
 	}
-	return &PG{pool: pool, cancelBudget: DefaultCancelSweepBudget, cancelChunk: DefaultCancelSweepChunk}, nil
+	return &PG{pool: pool, cancelBudget: DefaultCancelSweepBudget, cancelChunk: DefaultCancelSweepChunk, kick: make(chan struct{}, 1)}, nil
 }
 
 // scrubbedDSNError replaces a driver error whose text embeds the DSN. It keeps Unwrap so

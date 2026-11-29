@@ -630,7 +630,7 @@ func TestRuntimeAsVerifyApp(t *testing.T) {
 			return suOne[int](t, su, `SELECT count(*)::int FROM verify.work_items WHERE job_id=$1 AND status='cancelled' AND addr_ciphertext IS NULL AND locked_by IS NULL`, jobID)
 		}
 		unswept := func() int {
-			snap, known, err := pg.JobStatusSnapshot(ctx, jobID, owner)
+			snap, known, err := pg.JobStatusSnapshot(WithUnswept(ctx), jobID, owner)
 			if err != nil || !known {
 				t.Fatalf("JobStatusSnapshot as verify_app: %v known=%v", err, known)
 			}
@@ -646,6 +646,10 @@ func TestRuntimeAsVerifyApp(t *testing.T) {
 		}
 		if c, u := cancelled(), unswept(); c != 4 || u != 6 {
 			t.Fatalf("after the first bounded call: %d cancelled, %d unswept, want 4 and 6", c, u)
+		}
+		// CONTROL for the flag: a plain status read of the same job (what a poll does) does NOT count the unswept rows; only the read that asks for them does.
+		if plain, _, err := pg.JobStatusSnapshot(ctx, jobID, owner); err != nil || plain.Unswept != 0 || plain.Totals.Cancelled != 4 {
+			t.Fatalf("a plain status read = %+v err=%v, want Unswept 0 (not asked for) and the same 4 cancelled rows", plain, err)
 		}
 		got, err := pg.DequeueReady(ctx, "worker-sweep", 100, now.Add(time.Hour))
 		if err != nil {

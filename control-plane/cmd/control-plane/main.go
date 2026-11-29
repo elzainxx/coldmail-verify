@@ -639,7 +639,13 @@ func startRawPartitionMaintenance(ctx context.Context, cfg config.Config, rp sto
 func startCancelSweepMaintenance(ctx context.Context, cfg config.Config, sw store.CancelSweeper) {
 	log.Printf("cancel-sweep: maintenance starting (budget %s per pass; rechecks every %s after a pass that moved rows, every %s otherwise)",
 		cfg.CancelSweepBudget(), store.CancelSweepBusyEvery, store.CancelSweepIdleEvery)
-	go store.RunCancelSweepMaintenance(ctx, sw, cfg.CancelSweepBudget(), store.CancelSweepBusyEvery, store.CancelSweepIdleEvery, log.Printf)
+	// A store that can say "a cancel left rows behind" (the Postgres one) wakes the loop at once, so the sweep goes on between the caller's repeats; any other
+	// sweeper just runs on its cadence.
+	var kick <-chan struct{}
+	if k, ok := sw.(interface{ CancelSweepKick() <-chan struct{} }); ok {
+		kick = k.CancelSweepKick()
+	}
+	go store.RunCancelSweepMaintenanceKicked(ctx, sw, kick, cfg.CancelSweepBudget(), store.CancelSweepBusyEvery, store.CancelSweepIdleEvery, log.Printf)
 }
 
 func startHealthWatcher(ctx context.Context, cfg config.Config, client *node.HTTPClient, pg *store.PG, tokenFor func(string) string, live *config.Live, waker *auditWaker) {

@@ -193,9 +193,10 @@ SELECT ordinal, COALESCE(item_id, '') FROM verify.job_rows WHERE job_id = $1 AND
 // equal the listing's rows row by row, and the two are disjoint by construction (a work item has one status). The owner predicate is
 // `owner_user_id = $2` on the job, as in every other read; a job that is not the caller's yields no row at all.
 //
-// The last column (JobSnapshot.Unswept, ADR-0025) is, for a CANCELLED job only, how many of its work items are still ready or waiting_retry: the rows its
-// cancel has not yet swept. It is computed only when the job is cancelled (a CASE, so the status poll of every other job pays nothing for it), from the
-// same snapshot as the rest.
+// The last column (JobSnapshot.Unswept, ADR-0025) is, for a CANCELLED job and only when the caller asked for it (parameter $7, from store.WithUnswept), how many of
+// its work items are still ready or waiting_retry: the rows its cancel has not yet swept. It is asked for by the cancel's answer and by nothing else: counting them
+// walks the status index, which still holds an entry for every row the sweep has just moved, so a status poll that does not show the number must not pay for it. The
+// count is a lazily evaluated InitPlan inside a CASE, so it runs only when asked, from the same snapshot as the rest.
 const statusSnapshotSQL = `
 WITH j AS (
   SELECT id::text AS id, policy_key, policy_version, status, total_count, settled_count, submitted_at,
@@ -223,7 +224,7 @@ SELECT j.id, j.policy_key, j.policy_version, j.status, j.total_count, j.settled_
        (SELECT count(*) FROM r WHERE settled AND vstatus = $4)::int,
        (SELECT count(*) FROM r WHERE settled AND vstatus = $5)::int,
        (SELECT count(*) FROM r WHERE settled AND vstatus = $6)::int,
-       (CASE WHEN j.cancelled_at > 'epoch'::timestamptz
+       (CASE WHEN $7::boolean AND j.cancelled_at > 'epoch'::timestamptz
              THEN (SELECT count(*) FROM verify.work_items WHERE job_id = $1 AND status IN ('ready','waiting_retry'))
              ELSE 0 END)::int
 FROM j`
@@ -237,7 +238,7 @@ func (p *PG) JobStatusSnapshot(ctx context.Context, jobID, ownerUserID string) (
 	var completed, cancelled time.Time
 	var byStatus [4]int
 	err := p.pool.QueryRow(ctx, statusSnapshotSQL, jobID, nullStr(ownerUserID),
-		string(statusOrder[0]), string(statusOrder[1]), string(statusOrder[2]), string(statusOrder[3])).Scan(
+		string(statusOrder[0]), string(statusOrder[1]), string(statusOrder[2]), string(statusOrder[3]), wantsUnswept(ctx)).Scan(
 		&s.Job.ID, &s.Job.PolicyKey, &s.Job.PolicyVersion, &s.Job.Status, &s.Job.TotalCount, &s.Job.SettledCount, &s.Job.SubmittedAt,
 		&completed, &s.Job.CallerRef, &s.Job.OwnerUserID, &cancelled,
 		&s.Complete,

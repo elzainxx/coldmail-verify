@@ -276,7 +276,7 @@ func TestPGClaim_ChosenOnce_OnATableWithNoStatistics_AndNeverBlocksNorIsBlockedB
 			wg.Wait()
 			t.Fatalf("CancelJob call %d: known=%v err=%v", calls, known, err)
 		}
-		snap, _, err := pg.JobStatusSnapshot(ctx, jobID, owner)
+		snap, _, err := pg.JobStatusSnapshot(WithUnswept(ctx), jobID, owner)
 		if err != nil {
 			close(stop)
 			wg.Wait()

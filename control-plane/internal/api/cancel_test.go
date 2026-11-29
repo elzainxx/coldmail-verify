@@ -968,7 +968,7 @@ func cancelStoreSuite(t *testing.T, newEnv func(t *testing.T) cancelEnv) {
 		}
 		snap := func(jobID string) store.JobSnapshot {
 			t.Helper()
-			s, known, err := e.st.JobStatusSnapshot(ctx, jobID, e.owner)
+			s, known, err := e.st.JobStatusSnapshot(store.WithUnswept(ctx), jobID, e.owner)
 			if err != nil || !known {
 				t.Fatalf("snapshot: %v known=%v", err, known)
 			}

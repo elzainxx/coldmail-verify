@@ -396,7 +396,8 @@ type JobSnapshot struct {
 	Totals   JobTotals
 	// Unswept is, for a CANCELLED job, how many of its work items are still `ready` or `waiting_retry` at the moment of the read: the rows the cancel has not
 	// yet moved to `cancelled` (the sweep is bounded per call, ADR-0025). Items in flight are NOT counted (they finish and settle). It is 0 for a job that was
-	// never cancelled, and 0 once every unclaimed row is swept. Read in the same snapshot as everything else in the struct.
+	// never cancelled, and 0 once every unclaimed row is swept. Read in the same snapshot as everything else in the struct. ON POSTGRES IT IS FILLED ONLY WHEN THE
+	// CONTEXT ASKS (WithUnswept: the cancel's answer does, a status poll does not, because counting them costs a walk of the status index); the in-memory store always fills it.
 	Unswept int
 }
 

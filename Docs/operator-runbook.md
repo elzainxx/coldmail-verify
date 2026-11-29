@@ -227,7 +227,7 @@ old build. Running `ANALYZE verify.work_items` after a very large submission is 
   at once.
 - **A big cancel takes several calls, by design (ADR-0025).** The call commits `jobs.cancelled_at` first (from then on nothing of the job can be claimed) and then moves the unclaimed
   rows in chunks of 5,000 until its time budget (`TM_CANCEL_SWEEP_BUDGET_MS`, default 8000 ms) is used; it answers `200` with `remaining`, the rows still to sweep, and the
-  platform's repeat of the call (and the module's own maintenance loop, every 2 s while there is work and every 30 s otherwise) sweeps the rest. So a cancelled job that still shows
+  platform's repeat of the call (and the module's own maintenance loop: every 2 s while there is work, every 30 s otherwise, and at once when a call has left rows behind) sweeps the rest; a call sweeps with two workers (§5.3a has the numbers it logs). So a cancelled job that still shows
   `ready` rows is **not stuck**: `SELECT count(*) FROM verify.work_items WHERE job_id = '<id>' AND status IN ('ready','waiting_retry')` should fall at every repeat; watch the log line
   `cancel-sweep: moved N unclaimed row(s)`. A pass that fails logs `cancel-sweep: maintenance pass FAILED` and retries in 30 s. If the count does not fall and the calls and the loop
   report no error, look at lock contention on those rows (a long transaction holding them: the sweep skips locked rows). Raising the budget towards the caller's own timeout (the
@@ -236,6 +236,19 @@ old build. Running `ANALYZE verify.work_items` after a very large submission is 
   complete** until the reclaim sweep sees those leases expire (one lease TTL), and then the sweep ends them `cancelled` (never `ready`). A cancelled job that "will not complete"
   more than one TTL after a restart has a lease that is not expiring: look at `locked_at` of its `in_flight` items.
 - **It cannot be undone.** A `cancelled` item never becomes work again (no statement moves it), and there is no down migration: to re-verify, submit a new job.
+
+### 5.3a Reading a slow cancel (ADR-0025, "the numbers")
+
+Every call to `POST /v1/jobs/{id}/cancel` writes ONE log line, and every maintenance pass that moved rows (or took a second) writes one, with the job id and counts and durations only (no address, key
+or caller):
+
+`cancel: job=<id> outcome=<o> mark_ms sweep_ms chunks rows slowest_chunk_ms snapshot_ms total_ms remaining budget_ms auth_ms lock_ms workers chunk_size acquire_wait_ms pool=<in use>/<size> pool_waits pool_wait_ms`
+
+A chunk, or a wait for a connection, over a second also writes a line of its own (`cancel: slow chunk …`, `cancel: slow acquire …`). To find where a slow call went: **`budget_ms`** not 8000 means the dial
+`TM_CANCEL_SWEEP_BUDGET_MS` was set; **`lock_ms`** high is the job row's lock (something long holds it); **`acquire_wait_ms`** or **`pool_wait_ms`** high with `pool` at its size is a pool that
+is too small for the load (the module builds one of at least 12 connections, `pool_max_conns` in the DSN overrides); **`slowest_chunk_ms`** high with `chunk_size` falling is a database that is slow
+per row (CPU, disk, a checkpoint); **`snapshot_ms`** high is the read that builds the answer (it joins every row of the job). `total_ms` minus those is the handler's own time. A call never lasts more
+than about `budget_ms` plus half of it plus the answer's read: a chunk or a wait past that is abandoned (the chunks before it stay committed).
 
 ### 5.4 Is the vendor reachable? (`vendor_fallback` in `describe`, owner ruling C3)
 

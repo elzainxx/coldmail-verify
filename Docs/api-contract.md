@@ -229,6 +229,9 @@ settle). What a caller can rely on:
   `remaining` is `0` and wait for the in-flight rows.
 - **A call that is cut off by its caller keeps its progress.** Every finished chunk is committed, `cancel_requested` stays `true`, and the next call continues from there; before
   ADR-0025 a cut-off call rolled the whole sweep back and the next one started over, which is how a cancel of a 100,000-row job never finished.
+- **The budget is a bound, not a hope** (ADR-0025, round 3). A call stops starting chunks it does not expect to finish inside the budget, and abandons a wait for a database connection, or a
+  chunk after its first, at the budget plus half of it (a second at least); the chunks it had finished stay. The time of the answer's own read (the job's status) comes on top, and
+  every call writes one log line saying where its time went (`Docs/operator-runbook.md` §5.3a).
 - `remaining` is on the **cancel answer only**; `GET /v1/jobs/{id}` is unchanged. It is `0` for `already_complete`. `describe` lists it in `job_cancel_response`.
 
 **The arithmetic.** In every answer and every status read, `totals.submitted = totals.settled + totals.cancelled + totals.pending` (and the
@@ -275,6 +278,7 @@ claim refusing the unswept rows, repeats converging, the describe schema, each w
 `TestRunCancelSweepMaintenance_*` (the maintenance loop), and, over **real Postgres at 100,000 rows through the handler with the platform's 15 s request timeout**, by
 `TestPGCancel_AHundredThousandRowJob_IsCancelledInTime_AndEverythingReadsBackFast` (one call answers in under 12 s, repeats converge inside 60 s, the status route says
 complete with 100,000 cancelled, and the results walked in pages of 1,000 serve every row once with each page fast; every duration is logged),
+`TestPGCancel_TheRealShape_*` (the shape of the real stack: a keyed bulk job, a real drainer, a status poller, autovacuum on, a 45 s client timeout; one call under 12 s, complete within 25 s, every duration logged),
 `TestPGCancel_ASlowStack_NeverLosesProgress_AndConvergesByRepetition` (the same on a stack made slow on purpose, including a call cut off mid-sweep that keeps its chunks) and its
 paired control `TestPGCancel_Control_TheSingleStatementSweepLosesEverythingWhenTheRequestTimesOut` (the pre-0025 algorithm, under the same slowness and a deadline, keeps nothing).
 **The honest limit:** those three, `store.TestRuntimeAsVerifyApp/cancel_sweep_bounded` and `TestBuildAPI_StartsCancelSweepMaintenance` need a database and run only in CI; the

@@ -744,6 +744,7 @@ func (s *Server) jobStatusBody(jobID string, snap store.JobSnapshot) (map[string
 // It is NOT stopped by kill-switch Rung 4: cancelling takes no work and produces no verdict; it only withdraws queued work, which is what an operator who
 // paused the drainer would want a caller to be able to do.
 func (s *Server) handleJobCancel(w http.ResponseWriter, r *http.Request) {
+	began := time.Now()
 	_, ownerUserID, ok := s.authenticate(r, true)
 	if !ok {
 		writeErr(w, codeUnauthenticated, "auth rejected: no valid per-caller key or legacy token")
@@ -758,21 +759,31 @@ func (s *Server) handleJobCancel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, codeUnavailable, "orchestrator or policy not wired (no DB/pepper)")
 		return
 	}
-	outcome, known, err := s.canceller.CancelJob(r.Context(), jobID, ownerUserID)
+	// ONE line per call says where its time went (ADR-0025, "the numbers"): the store fills the trace, the handler adds the authentication and the answer's read.
+	tctx, trace := store.WithCancelTrace(r.Context())
+	cl := &cancelCallLog{job: jobID, began: began, authMS: time.Since(began).Milliseconds(), trace: trace, outcome: "error", remaining: -1}
+	defer cl.emit()
+	outcome, known, err := s.canceller.CancelJob(tctx, jobID, ownerUserID)
 	if err != nil {
 		writeErr(w, codeInternalError, "job cancel: store write failed")
 		return
 	}
 	if !known {
 		// The same 404, byte for byte, as the status and results routes give for "absent" and for "not yours" (D1: never a 403, which would confirm the id).
+		cl.outcome = "not_found"
 		writeErr(w, codeNotFound, "job absent, or owned by a different caller (tenancy scoping, D1)")
 		return
 	}
-	snap, known, err := s.jobs.JobStatusSnapshot(r.Context(), jobID, ownerUserID)
+	cl.outcome = string(outcome)
+	// The answer's own read asks for the number of rows still unswept (store.WithUnswept): nothing else does, because counting them is not free.
+	snapStart := time.Now()
+	snap, known, err := s.jobs.JobStatusSnapshot(store.WithUnswept(r.Context()), jobID, ownerUserID)
+	cl.snapshotMS = time.Since(snapStart).Milliseconds()
 	if err != nil {
 		writeErr(w, codeInternalError, "job cancel: snapshot read failed")
 		return
 	}
+	cl.remaining = snap.Unswept
 	if !known {
 		writeErr(w, codeNotFound, "job absent, or owned by a different caller (tenancy scoping, D1)")
 		return

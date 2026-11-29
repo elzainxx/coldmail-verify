@@ -46,7 +46,6 @@ package store
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -68,7 +67,7 @@ const (
 )
 
 // SetCancelSweep sets the cancel sweep's budget (how long one call keeps taking chunks; 0 = exactly one chunk per call) and chunk (rows per statement; <= 0
-// = DefaultCancelSweepChunk). main calls it once, from TM_CANCEL_SWEEP_BUDGET_MS, before the store serves; a test calls it before it starts. It is not safe
+// = DefaultCancelSweepChunk; the sweep adapts the size it actually uses between cancelSweepMinChunk and this). main calls it once, from TM_CANCEL_SWEEP_BUDGET_MS, before the store serves; a test calls it before it starts. It is not safe
 // to call while the store is in use.
 func (p *PG) SetCancelSweep(budget time.Duration, chunk int) {
 	if budget < 0 {
@@ -78,6 +77,7 @@ func (p *PG) SetCancelSweep(budget time.Duration, chunk int) {
 		chunk = DefaultCancelSweepChunk
 	}
 	p.cancelBudget, p.cancelChunk = budget, chunk
+	p.chunkHint.Store(0) // the chunk size the sweeps had learned belonged to the old maximum
 }
 
 // cancelSweepChunkSQL moves up to $3 not-yet-claimed work items of the job to `cancelled`: terminal, free (no verdict, no LOG row), plaintext purged (DR-4,
@@ -109,152 +109,6 @@ WHERE j.cancelled_at IS NOT NULL
   AND EXISTS (SELECT 1 FROM verify.work_items w WHERE w.job_id = j.id AND w.status IN ('ready', 'waiting_retry'))
 ORDER BY j.cancelled_at
 LIMIT $1`
-
-// CancelJob: see Store.CancelJob. Two steps: markCancelled decides the outcome and commits cancelled_at (a short transaction), then sweepJob moves the
-// unclaimed rows in bounded chunks. A call that runs out of budget returns normally with rows left; JobStatusSnapshot says how many.
-func (p *PG) CancelJob(ctx context.Context, jobID, ownerUserID string) (vocab.CancelOutcome, bool, error) {
-	outcome, known, err := p.markCancelled(ctx, jobID, ownerUserID)
-	if err != nil || !known || outcome == vocab.CancelAlreadyComplete {
-		return outcome, known, err
-	}
-	// The sweep runs for a repeat too (outcome already_cancelled): that is what carries a cancel that was cut off, or that ran out of budget, to its end
-	// when the caller repeats it; and it converges a straggler (an item added to a cancelled job) even if one ever did slip through.
-	if _, err := p.sweepJob(ctx, jobID, p.cancelBudget); err != nil {
-		return "", false, fmt.Errorf("store: cancel job sweep: %w", err)
-	}
-	return outcome, true, nil
-}
-
-// markCancelled is tx A of the protocol: decide the outcome and, for a first cancel of an unfinished job, commit jobs.cancelled_at. It touches no work item.
-func (p *PG) markCancelled(ctx context.Context, jobID, ownerUserID string) (vocab.CancelOutcome, bool, error) {
-	// The owner predicate is IN the query (a job that is not the caller's matches no row, exactly like GetJob: the handler's 404 for both). nullStr maps ""
-	// to NULL, and `owner_user_id = NULL` matches nothing.
-	//
-	// First, without a lock: cancelled_at is written once and never cleared, so a job that already shows it is already cancelled, and a repeat (the platform
-	// repeats the call at every tick) neither waits for a lock nor holds one.
-	var cancelled bool
-	err := p.pool.QueryRow(ctx,
-		`SELECT cancelled_at IS NOT NULL FROM verify.jobs WHERE id = $1 AND owner_user_id = $2`,
-		jobID, nullStr(ownerUserID)).Scan(&cancelled)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", false, nil // no such job, or not yours: indistinguishable by design
-	}
-	if err != nil {
-		return "", false, fmt.Errorf("store: cancel job read: %w", err)
-	}
-	if cancelled {
-		return vocab.CancelAlreadyCancelled, true, nil
-	}
-
-	tx, err := p.pool.Begin(ctx)
-	if err != nil {
-		return "", false, fmt.Errorf("store: cancel job begin: %w", err)
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck // rollback after commit is a no-op; on the no-op outcomes it discards nothing
-
-	// Now with the lock, and read again: another cancel may have won it between the two reads.
-	err = tx.QueryRow(ctx,
-		`SELECT cancelled_at IS NOT NULL FROM verify.jobs WHERE id = $1 AND owner_user_id = $2 FOR UPDATE`,
-		jobID, nullStr(ownerUserID)).Scan(&cancelled)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, fmt.Errorf("store: cancel job lock: %w", err)
-	}
-	if cancelled {
-		return vocab.CancelAlreadyCancelled, true, nil
-	}
-	var complete bool
-	if err := tx.QueryRow(ctx,
-		`SELECT NOT EXISTS (SELECT 1 FROM verify.work_items WHERE job_id = $1 AND status NOT IN ('settled', 'dead', 'cancelled'))`,
-		jobID).Scan(&complete); err != nil {
-		return "", false, fmt.Errorf("store: cancel job completion: %w", err)
-	}
-	if complete {
-		// Every row is already final: nothing to cancel, nothing is written, and the job is NOT marked cancelled.
-		return vocab.CancelAlreadyComplete, true, nil
-	}
-	if _, err := tx.Exec(ctx, `UPDATE verify.jobs SET cancelled_at = now() WHERE id = $1`, jobID); err != nil {
-		return "", false, fmt.Errorf("store: cancel job mark: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return "", false, fmt.Errorf("store: cancel job commit: %w", err)
-	}
-	return vocab.CancelCancelled, true, nil
-}
-
-// sweepJob moves the job's unclaimed work items to `cancelled` in chunks of p.cancelChunk rows, each chunk one statement that commits on its own, until a chunk
-// takes fewer rows than it asked for (nothing more to take right now) or the budget cannot fit another chunk. At least one chunk always runs, so every call
-// makes progress, and a context that ends mid-way keeps the chunks already committed. It returns the number of rows moved.
-//
-// "Fits another chunk" is judged from the last chunk's own duration: the call answers within the budget plus the error of that estimate, not budget plus a
-// whole chunk on a stack whose chunks are slow.
-func (p *PG) sweepJob(ctx context.Context, jobID string, budget time.Duration) (int, error) {
-	chunk := p.cancelChunk
-	if chunk <= 0 {
-		chunk = DefaultCancelSweepChunk
-	}
-	deadline := time.Now().Add(budget)
-	swept := 0
-	for {
-		started := time.Now()
-		tag, err := p.pool.Exec(ctx, cancelSweepChunkSQL, jobID, vocab.ReasonCancelledByCaller, chunk)
-		if err != nil {
-			return swept, err
-		}
-		n := int(tag.RowsAffected())
-		swept += n
-		if n < chunk {
-			return swept, nil
-		}
-		if time.Until(deadline) < time.Since(started) {
-			return swept, nil
-		}
-	}
-}
-
-// SweepCancelledJobs is the maintenance form of the sweep (CancelSweeper): for every cancelled job that still holds unclaimed rows (oldest cancel first, at most
-// cancelSweepJobsPerPass per pass), sweep in chunks until the budget is used. It exists so a job converges even when nobody repeats the cancel (the platform
-// repeats it at every tick, but a platform that stopped, or a process that restarted between the commit of cancelled_at and the end of the sweep, must not leave
-// rows behind). It is not caller-scoped: it moves rows only of jobs that a caller already cancelled, and shows nothing of them. Returns the rows moved.
-func (p *PG) SweepCancelledJobs(ctx context.Context, budget time.Duration) (int, error) {
-	rows, err := p.pool.Query(ctx, cancelledJobsWithWorkSQL, cancelSweepJobsPerPass)
-	if err != nil {
-		return 0, fmt.Errorf("store: cancelled jobs with unclaimed work: %w", err)
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return 0, fmt.Errorf("store: cancelled jobs with unclaimed work scan: %w", err)
-		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, fmt.Errorf("store: cancelled jobs with unclaimed work rows: %w", err)
-	}
-
-	deadline := time.Now().Add(budget)
-	swept := 0
-	for i, id := range ids {
-		left := time.Until(deadline)
-		if left < 0 {
-			left = 0
-		}
-		if i > 0 && left == 0 {
-			break // the first job always gets a chunk; the others only if the pass has time left
-		}
-		n, err := p.sweepJob(ctx, id, left)
-		swept += n
-		if err != nil {
-			return swept, fmt.Errorf("store: sweep cancelled job: %w", err)
-		}
-	}
-	return swept, nil
-}
 
 // ReleaseCancelledWorkItem: see Store.ReleaseCancelledWorkItem. One statement; it joins the job so the decision and the transition cannot be
 // separated by another statement.

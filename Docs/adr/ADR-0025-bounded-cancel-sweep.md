@@ -1,6 +1,6 @@
 # ADR-0025 — The cancel sweep is bounded: `cancelled_at` first, then the unclaimed rows in chunks (`remaining`, `TM_CANCEL_SWEEP_BUDGET_MS`)
 
-- **Status:** ACCEPTED (2026-11-29) — Phase 8 chunk A1, on a finding of the platform. **AMENDED 2026-11-29 (round 2):** the claim statement and the sweep chunk are `MATERIALIZED` CTEs, see "Amendment: the claim's shape" below.
+- **Status:** ACCEPTED (2026-11-29) — Phase 8 chunk A1, on a finding of the platform. **AMENDED 2026-11-29 (round 2):** the claim statement and the sweep chunk are `MATERIALIZED` CTEs, see "Amendment: the claim's shape" below. **AMENDED again (round 3):** the budget is a hard bound, the chunk adapts, two workers, a pool of at least 12, the timing line, see "Amendment 2: the real shape".
 - **Kind:** additive behaviour change and one additive response key. **No door is reopened.** Door 1 gains one key (`remaining`) on the cancel answer and nothing else;
   Door 2 (the LOG) is not touched; Door 3 is unchanged (a swept row's plaintext is still purged in the statement that cancels it); Door 4 gains no word; Door 5 is untouched.
   No migration: no table, column, index, grant or constraint changes.
@@ -8,7 +8,7 @@
 - **Amends:** [ADR-0023](ADR-0023-cancel-a-bulk-job-and-vendor-reachability.md) (the cancel is no longer one transaction; every guarantee that ADR states is kept, see "What does not change").
 - **Governs:** `control-plane/internal/store` (`postgres_cancel.go`: `CancelJob`, `markCancelled`, `sweepJob`, `SweepCancelledJobs`, `SetCancelSweep`; `cancel_maintenance.go`;
   `mem_cancel.go`; `JobSnapshot.Unswept` and `statusSnapshotSQL`) · `internal/api` (`handleJobCancel`, `describe.go`) · `internal/config` (`TM_CANCEL_SWEEP_BUDGET_MS`) ·
-  `cmd/control-plane` (`startCancelSweepMaintenance`) · and, since the amendment, the claim statement `dequeueReadySQL` (`DequeueReady`, `postgres.go`).
+  `cmd/control-plane` (`startCancelSweepMaintenance`) · and, since the amendment, the claim statement `dequeueReadySQL` (`DequeueReady`, `postgres.go`) · and, since round 3, `postgres_cancel_sweep.go` (the sweep's workers, its hard deadline and its adaptive chunk), `cancel_trace.go` (the numbers), `OpenPG`'s pool floor and `internal/api/cancel_log.go`.
 
 ---
 
@@ -135,6 +135,55 @@ statements are keyed updates and ordered reads. Nothing else changed.
 **What this does not claim.** It does not claim the old statement is slow on every database: the plan depends on the statistics the planner has. It claims the property that matters:
 **with the new statement the rows are chosen once, so no plan can make the claim quadratic.**
 
+## Amendment 2: the real shape (round 3, "one call lasted 45 s")
+
+**The finding.** With the claim fixed the platform's 100,000-row proof passed, but only just: the job was `cancelled` 54.7 s after the request (target 60 s). The engine's slow-step log
+said the single cancelling step took 52.2 s, of which ONE `POST /v1/jobs/{id}/cancel` call lasted 45 s although the sweep budget is 8 s, and the sweep ran at about 2,400 rows a second
+(5,000-row chunks of about 2 s) where the CI test of `cancel_bulk_pg_test.go` does about 40,000. The stack that produced it is not the CI test's: a job created through the real keyed bulk
+path (no statistics, fresh hint bits), autovacuum running, a real drainer (batch 10, a 20 ms verifier), the platform reading `GET /v1/jobs/{id}` every second (a join over 100,000 rows each
+time), the cancel repeated every 200 ms, two CPUs shared with Postgres and every other service, and ONE database shared with the platform.
+
+**What was and was not determined.** Where the 45 s went is **not known**: nothing in the code can be run here, and the module logged nothing that says. What the code reading did find is a set of
+real, separate reasons a call can outlast its budget or a sweep can crawl on a busy stack, each fixed or logged below. The first thing the next runner run will show is the new log line (below),
+which names the step.
+
+**Where the reading looked, and what it found.**
+
+| Candidate | Found | Done |
+|---|---|---|
+| the budget not being a bound | the budget stopped the CHUNK LOOP but nothing bounded a wait for a pooled connection, or a single chunk that ran for tens of seconds: either alone makes a call last as long as it likes | **fixed**: a wait for a connection and every chunk after the first are abandoned at a hard deadline (budget plus half of it, at least a second); the first chunk of a call is never abandoned; an abandoned chunk is rolled back whole and the chunks before it are kept |
+| the pool | `pgxpool` defaults to the larger of 4 and the CPU count: FOUR connections for the drainer, every status read of the job, the cancel's own chunks and answer, the maintenance loops, the results listing. A few slow reads make everything else wait for a connection | **fixed**: `OpenPG` builds a pool of at least 12 unless the DSN names `pool_max_conns` |
+| the status poll's extra work | every status read of a cancelled job counted its unswept rows (a walk of `idx_work_items_job_status`, which still holds an entry for each row the sweep has just moved, until autovacuum removes them), although only the cancel's answer shows the number | **fixed**: the count is made only when the read asks for it (`store.WithUnswept`, set by the cancel's answer); a poll no longer pays for it |
+| a chunk's size | a fixed 5,000 rows is about a second on a fast stack and about two on a slow one, and a chunk that is cut off loses all of it | **fixed**: the chunk size follows the time a chunk takes (halved when over 1.5 s, doubled when under a quarter of a second, between 250 rows and the configured size) and is remembered across calls |
+| one sweeper | one goroutine on one connection | **changed**: a call with a time budget sweeps with TWO workers on separate connections (the chunks lock what they take with `SKIP LOCKED`, so they never touch the same row); a call with no budget (the tests' "exactly one chunk") stays one worker |
+| waiting for the loop | the maintenance loop waits 30 s when idle, so a call that left rows behind got a second sweeper only after up to 30 s | **fixed**: a call that leaves rows behind wakes the loop at once (`CancelSweepKick`) |
+| the sweep's own scan | each chunk scans the status index from the start of the job's range, so chunk k walks the k x chunk entries the earlier chunks left (dead until autovacuum), about n^2 / (2 x chunk) visits in all (about a million at 100,000 rows and 5,000 per chunk; twice that if the chunk halves) | **not changed** (the observed rate was steady over 40 s, which a quadratic growth would not give); the log's `slowest_chunk_ms` and the order of the slow-chunk lines would show it. The change, if the data asks for it, is a keyset (`idempotency_key` ranges on `uq_work_items_job_idem`) so no chunk rescans |
+| the claim after the cancel | until the sweep ends, every claim statement of the drainer evaluates the "job is cancelled" predicate for each unswept row before it can say nothing is leasable (about 100,000 primary-key probes, a few hundred milliseconds of CPU, every idle poll) | **not changed**; it is the cost of an unfinished sweep, and the faster the sweep the shorter it lasts |
+| `GET /v1/jobs/{id}` | one statement joining all 100,000 `job_rows` to `work_items` and the LOG, at every poll, and again inside every cancel call to build the answer | **not changed** (a rewrite of the status totals is a larger change than a finding with no number can justify); `snapshot_ms` in the line says what it costs. If it is the 45 s, the change is to count by work item and correct for duplicates rather than join every row |
+| TOAST, WAL, hint bits | `addr_ciphertext` is under the 2 kB TOAST threshold (an AES-GCM blob of an address), so purging it is an in-line tuple rewrite, not TOAST work; WAL is one heap record and three index records a row; rows written seconds earlier have no hint bits, which the first reader (the sweep or the first poll) sets once | nothing to change |
+| row locks by the drainer | the drainer holds at most one batch of 10 leased rows; the sweep skips locked rows and never waits for them | nothing to change |
+| `ANALYZE` after a bulk submit | `verify_app` owns none of the tables (`verify_owner` does), so it may not run it, and with the claim and the chunk as `MATERIALIZED` CTEs no plan depends on statistics | not done |
+
+**The numbers (`cancel: job=...`).** Every call to the cancel route writes ONE line, and every maintenance pass that moved rows (or took a second) writes one: the job id and counts and durations,
+no address, no key, no caller.
+
+```
+cancel: job=<id> outcome=<o> mark_ms=<> sweep_ms=<> chunks=<n> rows=<n> slowest_chunk_ms=<> snapshot_ms=<> total_ms=<> remaining=<n> budget_ms=<> auth_ms=<> lock_ms=<>
+        workers=<n> chunk_size=<n> acquire_wait_ms=<> pool=<in use>/<size> pool_waits=<n> pool_wait_ms=<>
+```
+
+and a line of its own for any chunk or wait for a connection over a second (`cancel: slow chunk job=... rows=... chunk_size=... ms=...`, `cancel: slow acquire job=... ms=...`). Reading it:
+`budget_ms` is what the call ran with (if it is not 8000, the dial was set); `auth_ms` is the time in authentication before the store was reached; `mark_ms` is the whole of the first step and
+`lock_ms` the part of it spent on the job row's lock; `sweep_ms` is every chunk and every wait for a connection; `acquire_wait_ms` is the sweep workers' own wait for connections and
+`pool_wait_ms` the pool's total over the call (anyone's), so a pool that is too small shows there; `snapshot_ms` is the read that builds the answer; `total_ms` minus the sum of those is
+the handler's own time. A maintenance pass logs `cancel-sweep: moved N unclaimed row(s) ... (pass: jobs=... chunks=... slowest_chunk_ms=... list_ms=... sweep_ms=... total_ms=...)`.
+
+**The real-shape test.** `TestPGCancel_TheRealShape_AKeyedBulkJobWithADrainerAndAPoller_IsCancelledAndCompleteInTime` builds the stack the proof ran, on a scratch database with autovacuum
+left on and nothing analysed: a 100,000-row job through the keyed `POST /v1/verify/bulk`, a real drainer goroutine (batch 10, a verifier that takes 20 ms an item, a 65 s lease), a status
+poller every second, then the cancel through the handler with a 45 s client timeout, repeated at a 200 ms tick. It asserts that **one call answers in under 12 s** and that the job is
+**cancelled and complete within 25 s of the first call**, and it logs every duration (the submit, each cancel call with its store line, the results walk, the polls). CI-only; it could not be
+run where it was written, and a CI runner is not the platform's stack: its numbers say the shape holds, and the next proof's log says what the real stack does.
+
 ## Alternatives considered
 
 - **Raise the platform's timeout.** The module does not own the caller's timeout, and any finite timeout is beaten by a large enough job; the livelock is in the module.
@@ -185,6 +234,11 @@ statements are keyed updates and ordered reads. Nothing else changed.
     the planner would choose on that runner) and **expects it to be cancelled by the timeout**, or, on a machine fast enough to finish, to show `LockRows` executed more than once;
     it fails, printing the plan, if it does neither. **These two could not be run where they were written; the runner is their first run, and the control is the part most likely to need
     adjusting** (if the old statement finishes with `LockRows` once, the fixture did not reproduce the plan and the control says so).
+  - **the real shape (amendment 2):** `TestPGCancel_TheRealShape_*` (above), which logs every duration; `TestOpenPG_ThePoolIsAtLeastTheFloor_UnlessTheDSNNamesASize` (the pool is at least 12
+    unless the DSN says otherwise, with the sized-DSN control); the `cancel_sweep_bounded` subtest also holds that a plain status read does NOT count the unswept rows and the one that asks does.
+    With no database, here and in every run: `TestSweepRun_*` (the chunk size follows the time a chunk takes, the first chunk is the one never abandoned, a finished run hands out nothing),
+    `TestIsDeadlineErr` (a deadline is not mistaken for a database error, and the reverse), `TestRunCancelSweepMaintenanceKicked_*` (a kick ends the wait; without one the loop waits) and the
+    `TestCancel_*TimingLine*` tests (one line per call, every field present and numeric, no address, no key, no caller; none for a call that never reached the store).
   - the last subtest of `TestPGCancel_StoreSuite` (the same suite the in-memory store meets), `store.TestRuntimeAsVerifyApp/cancel_sweep_bounded` (the new statements as the runtime
     login) and `TestBuildAPI_StartsCancelSweepMaintenance` (the loop is really started, and sweeps only cancelled jobs).
 - **Not proved by any of them:** a number for the production stack (the figures logged are the runner's, and the slow-stack test fixes its per-row cost by construction), the cancel
