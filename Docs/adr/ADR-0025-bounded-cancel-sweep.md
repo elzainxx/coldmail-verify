@@ -1,6 +1,6 @@
 # ADR-0025 — The cancel sweep is bounded: `cancelled_at` first, then the unclaimed rows in chunks (`remaining`, `TM_CANCEL_SWEEP_BUDGET_MS`)
 
-- **Status:** ACCEPTED (2026-11-29) — Phase 8 chunk A1, on a finding of the platform. **AMENDED 2026-11-29 (round 2):** the claim statement and the sweep chunk are `MATERIALIZED` CTEs, see "Amendment: the claim's shape" below. **AMENDED again (round 3):** the budget is a hard bound, the chunk adapts, two workers, a pool of at least 12, the timing line, see "Amendment 2: the real shape".
+- **Status:** ACCEPTED (2026-11-29) — Phase 8 chunk A1, on a finding of the platform. **AMENDED 2026-11-29 (round 2):** the claim statement and the sweep chunk are `MATERIALIZED` CTEs, see "Amendment: the claim's shape" below. **AMENDED again (round 3):** the budget is a hard bound, the chunk adapts, two workers, a pool of at least 12, the timing line, see "Amendment 2: the real shape". **AMENDED again (round 4):** the claim, the sweep chunk and every read a big job runs no longer depend on the table statistics (an `ARRAY(subselect)` instead of a join to the picked set, and a plan guard), see "Amendment 3".
 - **Kind:** additive behaviour change and one additive response key. **No door is reopened.** Door 1 gains one key (`remaining`) on the cancel answer and nothing else;
   Door 2 (the LOG) is not touched; Door 3 is unchanged (a swept row's plaintext is still purged in the statement that cancels it); Door 4 gains no word; Door 5 is untouched.
   No migration: no table, column, index, grant or constraint changes.
@@ -47,7 +47,7 @@ its duration for a 100,000-row job.
    before. A **repeat** does not even take the lock (`cancelled_at` is written once and never cleared, so a plain read says "already cancelled").
 2. **Then the unclaimed rows are swept in chunks**, each chunk **one statement and so its own transaction**: `WITH picked AS MATERIALIZED (SELECT
    w.id … WHERE job_id = $1 AND status IN ('ready','waiting_retry') FOR UPDATE OF w SKIP LOCKED LIMIT n) UPDATE verify.work_items w SET status = 'cancelled', … FROM picked WHERE
-   w.id = picked.id AND w.status IN ('ready','waiting_retry')` (the `MATERIALIZED` is the amendment below). It has the shape of the claim itself, takes **no lock on the job row**, and never queues behind the drainer (`SKIP LOCKED`). The chunk is **5,000 rows** (a constant, `DefaultCancelSweepChunk`: it
+   w.id = picked.id AND w.status IN ('ready','waiting_retry')` (the `MATERIALIZED` is amendment 1; it has itself been replaced by `id = ANY(ARRAY(subselect))` under a plan guard, amendment 3). It has the shape of the claim itself, takes **no lock on the job row**, and never queues behind the drainer (`SKIP LOCKED`). The chunk is **5,000 rows** (a constant, `DefaultCancelSweepChunk`: it
    bounds one statement's footprint, it is not an operator dial). A call **always runs at least one chunk** and keeps going while the next chunk is expected to fit in the
    time budget (judged from the duration of the last chunk), so every call makes progress and answers within the budget plus the error of that estimate.
 3. **The time budget is a dial: `TM_CANCEL_SWEEP_BUDGET_MS`, default 8000, accepted 100..30000.** It is deliberately below the platform's 15 s per attempt. It is also the
@@ -132,6 +132,9 @@ a handful); the job-row lock of the cancel and the `SELECT … FOR UPDATE` of th
 (`cancelledJobsWithWorkSQL`) is a plain `SELECT … EXISTS … ORDER BY … LIMIT` that locks nothing (its worst case under bad statistics is a slow read, not a lock held); the flywheel's
 statements are keyed updates and ordered reads. Nothing else changed.
 
+**Superseded in part by amendment 3.** The `MATERIALIZED` CTE chose the rows once but left the join of the picked set to the table to the planner, and on a table with stale statistics that
+join was the 45 s of round 4. The claim and the chunk are now `id = ANY(ARRAY(subselect))` under a plan guard; what this section says about the subselect, the audit and the guarantees stands.
+
 **What this does not claim.** It does not claim the old statement is slow on every database: the plan depends on the statistics the planner has. It claims the property that matters:
 **with the new statement the rows are chosen once, so no plan can make the claim quadratic.**
 
@@ -162,7 +165,7 @@ which names the step.
 | `GET /v1/jobs/{id}` | one statement joining all 100,000 `job_rows` to `work_items` and the LOG, at every poll, and again inside every cancel call to build the answer | **not changed** (a rewrite of the status totals is a larger change than a finding with no number can justify); `snapshot_ms` in the line says what it costs. If it is the 45 s, the change is to count by work item and correct for duplicates rather than join every row |
 | TOAST, WAL, hint bits | `addr_ciphertext` is under the 2 kB TOAST threshold (an AES-GCM blob of an address), so purging it is an in-line tuple rewrite, not TOAST work; WAL is one heap record and three index records a row; rows written seconds earlier have no hint bits, which the first reader (the sweep or the first poll) sets once | nothing to change |
 | row locks by the drainer | the drainer holds at most one batch of 10 leased rows; the sweep skips locked rows and never waits for them | nothing to change |
-| `ANALYZE` after a bulk submit | `verify_app` owns none of the tables (`verify_owner` does), so it may not run it, and with the claim and the chunk as `MATERIALIZED` CTEs no plan depends on statistics | not done |
+| `ANALYZE` after a bulk submit | `verify_app` owns none of the tables (`verify_owner` does), so it may not run it. Round 3 added that "with the claim and the chunk as `MATERIALIZED` CTEs no plan depends on statistics": **that was wrong**, see amendment 3 | not done, and not needed: the statements no longer depend on statistics |
 
 **The numbers (`cancel: job=...`).** Every call to the cancel route writes ONE line, and every maintenance pass that moved rows (or took a second) writes one: the job id and counts and durations,
 no address, no key, no caller.
@@ -183,6 +186,83 @@ left on and nothing analysed: a 100,000-row job through the keyed `POST /v1/veri
 poller every second, then the cancel through the handler with a 45 s client timeout, repeated at a 200 ms tick. It asserts that **one call answers in under 12 s** and that the job is
 **cancelled and complete within 25 s of the first call**, and it logs every duration (the submit, each cancel call with its store line, the results walk, the polls). CI-only; it could not be
 run where it was written, and a CI runner is not the platform's stack: its numbers say the shape holds, and the next proof's log says what the real stack does.
+
+## Amendment 3: no statement may depend on the table statistics (round 4, "the chunk that ran for 45 s")
+
+**The finding.** The platform's proof with the timeline of round 3 named the cause, and it is the claim's hazard again. Its cancel call at 06:35:15 logged `cancel: slow chunk … rows=0
+chunk_size=5000 ms=11992 (abandoned at the hard deadline, rolled back)`, then `outcome=error sweep_ms=44998 chunks=0 rows=0 … total_ms=45000`: **no chunk of that call ever finished in 45 s**.
+Meanwhile the maintenance loop, running the SAME chunk statement, moved 94,900 rows in 20 chunks in 995 ms (the slowest chunk 144 ms). The database samples at 20 s and 40 s showed exactly one
+session, `active`, waiting on no lock (running on a CPU), its transaction open 20 s and 40 s, executing the chunk statement, with 5,000 rows left `ready` (the rows it had locked) and 95,000
+cancelled by the loop. The table had been analysed while it held a handful of rows (an earlier stage of the run), was then bulk-loaded with 100,000 rows, and autovacuum's autoanalyze ran about
+17 s into the call: after that, the same statement took 144 ms.
+
+**The cause.** `WITH picked AS MATERIALIZED (…) UPDATE verify.work_items w … FROM picked WHERE w.id = picked.id` chooses the rows once (round 2's fix) but still leaves the planner to decide HOW
+to join the picked set to the table, and it decides from the statistics. With statistics that describe a tiny table (and a queue with nothing `ready` in it), it chose a nested loop whose cost is
+a pass over the table per picked row (or a pass over the picked set per table row): 5,000 picked rows against a 100,000-row table is about 5 x 10^8 row visits, tens of seconds of one CPU, with
+the 5,000 row locks held throughout. (That the plan was a nested loop with a scan is the diagnosis of the platform's owner from the timing and from the plan after autoanalyze; the plan itself
+was not captured, and the test below does not depend on knowing it.) Our CI tests never saw it because their tables had NEVER been analysed (default estimates, a sane plan); the hazard
+needs an analyse of the table while it is small, THEN a bulk load, and no analyse since. `verify_app` does not own the tables and cannot `ANALYZE` them: waiting for statistics was never a fix.
+
+**The rule (so it is not found a fourth time).** *A statement that joins a picked set to its table, or a read that joins big tables, must not depend on statistics.* Two things make that so,
+together (`plan_guard.go` is the code and the argument):
+
+1. **Shape.** No join between the picked set and the table. The rows are picked in an uncorrelated `ARRAY(subselect)`, which Postgres evaluates ONCE (an InitPlan), and the table is reached
+   through `id = ANY(that array)`: a primary-key probe per id.
+2. **The guard.** The transaction the statement runs in does `set_config('enable_seqscan', 'off', true)` (and `enable_hashjoin`, `enable_mergejoin`): `SET LOCAL`, user-settable, no
+   privilege. The planner is then left with nested loops that PROBE an index, so the cost of a statement depends on the size of the SET it handles, never on the size of the table it is joined
+   to or on what the statistics claim. It never makes a statement fail; where no index exists the planner still scans.
+
+**Old and new.**
+
+```sql
+-- the chunk, round 3 (the previous commit)                       -- the chunk, now (cancelSweepChunkSQL, run in its own transaction after the guard)
+WITH picked AS MATERIALIZED (                                      UPDATE verify.work_items
+  SELECT w.id FROM verify.work_items w                             SET status = 'cancelled', settled_at = now(), addr_ciphertext = NULL,
+  WHERE w.job_id = $1 AND w.status IN ('ready','waiting_retry')        locked_by = NULL, locked_at = NULL, last_reason = $2
+  FOR UPDATE OF w SKIP LOCKED LIMIT $3)                            WHERE id = ANY(ARRAY(
+UPDATE verify.work_items w SET status = 'cancelled', …               SELECT w.id FROM verify.work_items w
+FROM picked WHERE w.id = picked.id                                   WHERE w.job_id = $1 AND w.status IN ('ready','waiting_retry')
+  AND w.status IN ('ready','waiting_retry')                          FOR UPDATE OF w SKIP LOCKED LIMIT $3))
+                                                                     AND status IN ('ready','waiting_retry')
+```
+
+The claim (`dequeueReadySQL`) has the same change (`UPDATE … WHERE id = ANY(ARRAY(SELECT … ORDER BY domain, not_before FOR UPDATE OF w SKIP LOCKED LIMIT $1)) AND status IN (…) RETURNING …`, run
+under the guard). Every guarantee is kept: `SKIP LOCKED`; the job-level cancel exclusion in the claim's own statement; the status re-check on the locked row version; the `ORDER BY` that
+spreads a claim across domains; each chunk its own transaction; the job row's lock taken only by the short first transaction.
+
+**Every statement a big job runs, and what was done.**
+
+| Statement | Was | Now |
+|---|---|---|
+| the claim (`DequeueReady`) | `MATERIALIZED` CTE joined to the table | `id = ANY(ARRAY(subselect))`, guarded transaction |
+| the sweep chunk | the same | the same change, a guarded transaction per chunk |
+| `ReleaseCancelledWorkItem` (one row, by key, joined to its job by key) | one statement | the same statement in a guarded transaction |
+| settle, requeue, lease reclaim (the CAS by key, the lock query, the fold) | statements in a transaction | the guard is the transaction's first statement (the fold keeps its own, for the callers that reach it from elsewhere) |
+| `statusSnapshotSQL` (`job_rows` LEFT JOIN `work_items` LEFT JOIN the LOG on a `COALESCE()` key, read at every poll) | one statement | the same statement, read-only guarded transaction: only index probes, so a poll costs the job's size and not the LOG's |
+| the results page (an ordered walk of `job_rows` probing the work item and its verdict) | one statement | the same, guarded: ordered index scan, nested-loop probes, a page costs the page |
+| `JobCompletion`'s row count (`job_rows` LEFT JOIN `work_items`) | one statement | the same, guarded |
+| `cancelledJobsWithWorkSQL` (the maintenance list, a semi join) | one statement | the same, guarded: one probe of the job index per cancelled job |
+| the completion check `NOT EXISTS (… status NOT IN …)`, the unswept count, `jobSubmissionOf`'s counts | single-table reads | not changed: one table, one pass at worst, no join to misplan |
+| inserts of a submission, the settle's inserts | inserts | not changed |
+
+**The tests.** `store.TestPGStaleStats_EveryStatementOfABigJobStaysLinear` starts from the condition: `ANALYZE` while the tables hold a handful of rows (two finished jobs and three LOG
+rows), autovacuum switched OFF for them, then 100,000 rows inserted with set-based statements and no analyse after; the connections of the store under test carry a **10 s
+`statement_timeout`** (`ALTER DATABASE … SET`, set before its pool is opened), so a statement that goes quadratic is cancelled and fails the test with SQLSTATE 57014. It asserts the plans
+(under the guard no sequential scan of `work_items`, `job_rows` or the LOG, and no hash or merge join, in the claim, the chunk and the status snapshot) and times, with a bound each, the claim
+of 10 (exactly 10, under 2 s), the status snapshot, the completion check, a results page, one chunk of 5,000, the maintenance sweep, the settle of the rows in flight and the first and last
+results pages of the finished job; every duration is logged (`STALE …`). `api.TestPGCancel_TheRealShape_*` now starts from the same condition (an earlier stage's small keyed job finished
+and analysed, autovacuum off, a 10 s statement timeout) and so covers **the whole cancel through the handler** with the real drainer and the poller.
+
+**The paired control**, `store.TestPGStaleStats_Control_TheOldChunkStatementIsQuadratic`: the previous round's chunk statement, verbatim (kept in the test), on the same kind of table under a
+15 s `statement_timeout`. It must be cancelled (SQLSTATE 57014); on a machine fast enough to finish, its plan must show a scan executed at least a thousand times; if it does neither the
+test fails and prints the plan. **What was done to make it reproduce, and why:** the planner is kept from choosing an index scan, a bitmap scan, a hash join or a merge join (`SET LOCAL`, for
+the control's transaction only). The platform's runner chose the bad plan by itself from the stale statistics; this test cannot know what the planner on its own runner chooses, and a
+control that depends on the planner choosing the bad plan is not a control. The planner's OWN plan for the old statement on the stale statistics is logged next to it (`EXPLAIN` without
+`ANALYZE`), so a reader can see whether the unforced planner would have been bad there. **These tests could not be run where they were written; the runner is their first run.**
+
+**What this does not claim.** That the plan the platform's runner chose is the one the control forces; that a statement outside the list above is immune (the rule is the review question to
+ask of the next one); or that `enable_seqscan = off` is free: it costs three round trips per guarded transaction (begin, guard, commit), a few milliseconds, and a statement that really wants a
+hash join (two huge sets) must not use `guarded`. None of the guarded statements does.
 
 ## Alternatives considered
 

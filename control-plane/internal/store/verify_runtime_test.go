@@ -598,8 +598,8 @@ func TestRuntimeAsVerifyApp(t *testing.T) {
 		}
 	})
 
-	// ADR-0025: the BOUNDED cancel sweep and the maintenance sweep, as the runtime login. The chunk statement (WITH picked AS MATERIALIZED (SELECT ... FOR UPDATE OF w
-	// SKIP LOCKED LIMIT n) UPDATE ... FROM picked), the unswept count the snapshot reads and the maintenance query need only privileges verify_app already holds (SELECT, UPDATE on
+	// ADR-0025: the BOUNDED cancel sweep and the maintenance sweep, as the runtime login. The chunk statement (UPDATE ... WHERE id = ANY(ARRAY(SELECT ... FOR UPDATE OF w
+	// SKIP LOCKED LIMIT n)), run in a guarded transaction), the unswept count the snapshot reads and the maintenance query need only privileges verify_app already holds (SELECT, UPDATE on
 	// verify.work_items and verify.jobs, 0009); this proves it with the real login rather than by reading the grants, and reads every effect back through the
 	// superuser connection. One chunk of 4 rows per call, so the leftovers are exact.
 	t.Run("cancel_sweep_bounded", func(t *testing.T) {

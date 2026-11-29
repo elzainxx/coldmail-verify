@@ -205,15 +205,18 @@ deadline. **Every** stop that interrupts a batch leaves the rest of it leased, a
 
 ### 5.2a How the drainer claims work, and what a stuck claim looks like (ADR-0025, "the claim's shape")
 
-The drainer claims its batch with ONE statement: a `WITH picked AS MATERIALIZED (SELECT … ORDER BY domain, not_before FOR UPDATE OF w SKIP LOCKED LIMIT n) UPDATE
-verify.work_items … FROM picked …` (`DequeueReady`). The rows are chosen and locked **once** in that CTE, whatever the planner does with the join around it. It used to be
-`UPDATE … WHERE id IN (SELECT … LIMIT n FOR UPDATE SKIP LOCKED)`, which on a table with **no statistics** (a bulk load of a big job that autovacuum has not analysed yet) the
-planner could run as a nested loop that re-executes the subquery for every row of the table: one `UPDATE` that stayed `active` for tens of seconds, locked thousands of rows
-and leased far more than `n`, while everything that skips locked rows (the cancel sweep, the other claims) found nothing to take. **What to look for if a big job does not
-drain:** `SELECT now() - xact_start, state, left(query, 80) FROM pg_stat_activity WHERE query ILIKE '%verify.work_items%in_flight%'` shows the claim for **seconds**, never
-for tens of seconds; the statement text begins with `WITH picked AS MATERIALIZED`; and `SELECT count(*) FROM verify.work_items WHERE status = 'in_flight'` is a few multiples of
-`TM_QUEUE_DRAIN_BATCH_SIZE`, never thousands. A claim older than a minute with a statement that begins `UPDATE verify.work_items SET status='in_flight' … WHERE id IN (` is the
-old build. Running `ANALYZE verify.work_items` after a very large submission is harmless but is no longer needed for correctness.
+The drainer claims its batch with ONE statement, in a transaction that first turns off sequential scans and hash and merge joins (the "plan guard", ADR-0025 amendment 3):
+`UPDATE verify.work_items SET status = 'in_flight' … WHERE id = ANY(ARRAY(SELECT … ORDER BY domain, not_before FOR UPDATE OF w SKIP LOCKED LIMIT n)) AND status IN (…) RETURNING …`
+(`DequeueReady`). The rows are chosen and locked **once**, in an array evaluated once, and the table is reached by primary key: there is no join for the planner to get wrong. The
+cancel sweep's chunk has the same shape, and so does every read a big job runs, because **the statements must not depend on the table statistics**: the role the module runs as
+cannot `ANALYZE` the tables, and a bulk load of a big job lands in a table the database last analysed when it held a handful of rows. The earlier shapes failed exactly there:
+`UPDATE … WHERE id IN (SELECT … LIMIT n FOR UPDATE SKIP LOCKED)` re-ran its subquery per row of the table (round 2), and `WITH picked AS MATERIALIZED (…) UPDATE … FROM picked` let the
+planner choose a nested loop with a scan per picked row, so one chunk of 5,000 ran for 45 s on one CPU until autoanalyze happened to fix the plan (round 4). **What to look for if a big job
+does not drain or a cancel does not finish:** `SELECT now() - xact_start, state, wait_event, left(query, 120) FROM pg_stat_activity WHERE query ILIKE '%verify.work_items%'` shows a claim or
+a sweep chunk for **milliseconds to a second or two**, never for tens of seconds with `state = active` and no `wait_event` (that is a statement running on a CPU, the signature of a
+join gone quadratic); the statement text begins `UPDATE verify.work_items …` and contains `= ANY(ARRAY(`, never `IN (SELECT` and never `WITH picked`; and `SELECT count(*) FROM
+verify.work_items WHERE status = 'in_flight'` is a few multiples of `TM_QUEUE_DRAIN_BATCH_SIZE`, never thousands. A statement of the older shapes means an older build. Running `ANALYZE
+verify.work_items` after a very large submission is harmless and no longer needed for correctness.
 
 ### 5.3 A caller cancelled a job (owner ruling C2, migration `0020`)
 

@@ -25,6 +25,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/coldmail-verify/control-plane/internal/vocab"
 )
@@ -228,6 +229,33 @@ func (r *sweepRun) record(n, size int, took, waited time.Duration) {
 	}
 }
 
+// chunk runs ONE chunk as its own transaction on conn, with the plan guard on (plan_guard.go): begin, the guard, the statement, commit. It returns the rows moved. A
+// failure, or a context that ends, rolls the chunk back whole.
+func (r *sweepRun) chunk(ctx context.Context, conn *pgxpool.Conn, size int) (int, error) {
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		// A no-op after the commit. After a failure or an expired context the connection is usually gone already: a short, separate context keeps the rollback from
+		// ever being the thing that waits.
+		rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = tx.Rollback(rctx)
+	}()
+	if _, err := tx.Exec(ctx, planGuardSQL); err != nil {
+		return 0, err
+	}
+	tag, err := tx.Exec(ctx, cancelSweepChunkSQL, r.jobID, vocab.ReasonCancelledByCaller, size)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
 // work is one worker's loop.
 func (r *sweepRun) work() {
 	for {
@@ -257,7 +285,7 @@ func (r *sweepRun) work() {
 			ectx, ecancel = context.WithDeadline(r.ctx, r.hard)
 		}
 		started := time.Now()
-		tag, err := conn.Exec(ectx, cancelSweepChunkSQL, r.jobID, vocab.ReasonCancelledByCaller, size)
+		n, err := r.chunk(ectx, conn, size)
 		took := time.Since(started)
 		ecancel()
 		conn.Release()
@@ -271,7 +299,6 @@ func (r *sweepRun) work() {
 			r.fail(err)
 			return
 		}
-		n := int(tag.RowsAffected())
 		r.record(n, size, took, waited)
 		if took >= cancelSweepSlowLog {
 			log.Printf("cancel: slow chunk job=%s rows=%d chunk_size=%d ms=%d", r.jobID, n, size, took.Milliseconds())
@@ -355,22 +382,27 @@ func (p *PG) SweepCancelledJobs(ctx context.Context, budget time.Duration) (int,
 		tr.BudgetMS = budget.Milliseconds()
 	}
 	listStart := time.Now()
-	rows, err := p.pool.Query(ctx, cancelledJobsWithWorkSQL, cancelSweepJobsPerPass)
-	if err != nil {
-		return 0, fmt.Errorf("store: cancelled jobs with unclaimed work: %w", err)
-	}
+	// The list is a semi join of the cancelled jobs to the work items: guarded, so it probes the work items' job index once per cancelled job whatever the statistics say.
 	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return 0, fmt.Errorf("store: cancelled jobs with unclaimed work scan: %w", err)
+	if err := p.guarded(ctx, false, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, cancelledJobsWithWorkSQL, cancelSweepJobsPerPass)
+		if err != nil {
+			return fmt.Errorf("store: cancelled jobs with unclaimed work: %w", err)
 		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, fmt.Errorf("store: cancelled jobs with unclaimed work rows: %w", err)
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return fmt.Errorf("store: cancelled jobs with unclaimed work scan: %w", err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("store: cancelled jobs with unclaimed work rows: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return 0, err
 	}
 	if tr != nil {
 		tr.ListMS = msSince(listStart)

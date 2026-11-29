@@ -8,7 +8,7 @@ package store
 // database has not analysed it yet, which is the normal state of a job of 100,000 rows seconds after it was submitted) the planner turned that into a NESTED-LOOP
 // SEMI JOIN that RE-EXECUTES the subquery for every row of the outer scan: ~100,000 executions of Limit / LockRows, each skipping the rows this transaction had
 // already updated and locking ten more, so the cost is quadratic AND the statement leases far more than `n` rows. The fix is the statement's shape (a
-// MATERIALIZED common table expression, evaluated once whatever the planner does), and these tests hold it:
+// MATERIALIZED common table expression, evaluated once whatever the planner does; round 4 replaced it by an ARRAY(subselect) and a plan guard, see stale_stats_pg_test.go), and these tests hold it:
 //
 //   - TestPGClaim_ChosenOnce_OnATableWithNoStatistics_AndNeverBlocksNorIsBlockedByTheCancelSweep builds the condition (a job of 100,000 rows inserted with
 //     set-based statements into a table whose autovacuum is OFF and which is never analysed, with a check that no statistic exists), and holds: (a) the claim
@@ -70,22 +70,7 @@ func seedUnanalysedJob(t *testing.T, pg *PG, jobID, owner string, n int) {
 		}
 	}
 	started := time.Now()
-	for i, s := range []string{
-		fmt.Sprintf(`INSERT INTO verify.jobs (id, policy_key, policy_version, status, total_count, settled_count, owner_user_id)
-			VALUES ('%s'::uuid, 'cold-email', 1, 'running', %d, 0, '%s'::uuid)`, jobID, n, owner),
-		fmt.Sprintf(`INSERT INTO verify.work_items
-			(id, idempotency_key, job_id, domain, email_hash, policy_key, policy_version, config_fingerprint, status, attempt, not_before, addr_ciphertext, created_at)
-			SELECT md5('%[1]s:' || g)::uuid, sha256(convert_to('%[1]s:' || g, 'UTF8')), '%[1]s'::uuid, 'd' || (g %% 997) || '.claim.test',
-			       sha256(convert_to('h' || g, 'UTF8')), 'cold-email', 1, 'cfg_sha256:claim-shape', 'ready', 0, now() - interval '1 minute',
-			       decode(repeat('ab', 48), 'hex'), now()
-			FROM generate_series(0, %[2]d - 1) AS g`, jobID, n),
-		fmt.Sprintf(`INSERT INTO verify.job_rows (job_id, ordinal, work_item_id)
-			SELECT '%[1]s'::uuid, g, md5('%[1]s:' || g)::uuid FROM generate_series(0, %[2]d - 1) AS g`, jobID, n),
-	} {
-		if _, err := pg.Pool().Exec(ctx, s); err != nil {
-			t.Fatalf("seed statement %d: %v", i+1, err)
-		}
-	}
+	insertBulkJob(t, pg, jobID, owner, n)
 	// The precondition, read from the catalogue: no column statistic and no analyse of any kind. Without it the test would be about a table the planner knows.
 	var nStats, nAnalysed int
 	if err := pg.Pool().QueryRow(ctx, `SELECT count(*)::int FROM pg_stats WHERE schemaname = 'verify' AND tablename = 'work_items'`).Scan(&nStats); err != nil {
@@ -434,6 +419,28 @@ func TestPGClaim_Control_TheOldStatementShapeReExecutesItsSubquery(t *testing.T)
 		if !many {
 			t.Fatalf("the old statement ran its LockRows once (loops %v) in %s: the fixture did not reproduce the hazard, so the test above cannot see it; plan:\n  %s",
 				loops, took.Round(time.Millisecond), strings.Join(plan, "\n  "))
+		}
+	}
+}
+
+// insertBulkJob inserts a job, n ready work items (each with a ciphertext) and the n job rows that point at them, each as ONE set-based statement (nothing here is a real
+// address). It does not touch the tables' statistics or autovacuum settings: the caller decides what state the planner is in when the rows land.
+func insertBulkJob(t *testing.T, pg *PG, jobID, owner string, n int) {
+	t.Helper()
+	for i, s := range []string{
+		fmt.Sprintf(`INSERT INTO verify.jobs (id, policy_key, policy_version, status, total_count, settled_count, owner_user_id)
+			VALUES ('%s'::uuid, 'cold-email', 1, 'running', %d, 0, '%s'::uuid)`, jobID, n, owner),
+		fmt.Sprintf(`INSERT INTO verify.work_items
+			(id, idempotency_key, job_id, domain, email_hash, policy_key, policy_version, config_fingerprint, status, attempt, not_before, addr_ciphertext, created_at)
+			SELECT md5('%[1]s:' || g)::uuid, sha256(convert_to('%[1]s:' || g, 'UTF8')), '%[1]s'::uuid, 'd' || (g %% 997) || '.claim.test',
+			       sha256(convert_to('h' || g, 'UTF8')), 'cold-email', 1, 'cfg_sha256:claim-shape', 'ready', 0, now() - interval '1 minute',
+			       decode(repeat('ab', 48), 'hex'), now()
+			FROM generate_series(0, %[2]d - 1) AS g`, jobID, n),
+		fmt.Sprintf(`INSERT INTO verify.job_rows (job_id, ordinal, work_item_id)
+			SELECT '%[1]s'::uuid, g, md5('%[1]s:' || g)::uuid FROM generate_series(0, %[2]d - 1) AS g`, jobID, n),
+	} {
+		if _, err := pg.Pool().Exec(context.Background(), s); err != nil {
+			t.Fatalf("seed statement %d: %v", i+1, err)
 		}
 	}
 }

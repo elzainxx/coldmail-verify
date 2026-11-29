@@ -237,14 +237,17 @@ func (p *PG) JobStatusSnapshot(ctx context.Context, jobID, ownerUserID string) (
 	var s JobSnapshot
 	var completed, cancelled time.Time
 	var byStatus [4]int
-	err := p.pool.QueryRow(ctx, statusSnapshotSQL, jobID, nullStr(ownerUserID),
-		string(statusOrder[0]), string(statusOrder[1]), string(statusOrder[2]), string(statusOrder[3]), wantsUnswept(ctx)).Scan(
-		&s.Job.ID, &s.Job.PolicyKey, &s.Job.PolicyVersion, &s.Job.Status, &s.Job.TotalCount, &s.Job.SettledCount, &s.Job.SubmittedAt,
-		&completed, &s.Job.CallerRef, &s.Job.OwnerUserID, &cancelled,
-		&s.Complete,
-		&s.Totals.Submitted, &s.Totals.Settled, &s.Totals.Duplicates, &s.Totals.Malformed, &s.Totals.Cancelled,
-		&byStatus[0], &byStatus[1], &byStatus[2], &byStatus[3],
-		&s.Unswept)
+	// The read joins every row of the job to its work item and its verdict: the plan must not depend on the statistics (plan_guard.go), so it runs guarded.
+	err := p.guarded(ctx, false, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, statusSnapshotSQL, jobID, nullStr(ownerUserID),
+			string(statusOrder[0]), string(statusOrder[1]), string(statusOrder[2]), string(statusOrder[3]), wantsUnswept(ctx)).Scan(
+			&s.Job.ID, &s.Job.PolicyKey, &s.Job.PolicyVersion, &s.Job.Status, &s.Job.TotalCount, &s.Job.SettledCount, &s.Job.SubmittedAt,
+			&completed, &s.Job.CallerRef, &s.Job.OwnerUserID, &cancelled,
+			&s.Complete,
+			&s.Totals.Submitted, &s.Totals.Settled, &s.Totals.Duplicates, &s.Totals.Malformed, &s.Totals.Cancelled,
+			&byStatus[0], &byStatus[1], &byStatus[2], &byStatus[3],
+			&s.Unswept)
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return JobSnapshot{}, false, nil // no such job, or not yours: indistinguishable by design
 	}

@@ -8,7 +8,9 @@ package api
 //
 //   - a job created through the REAL keyed bulk path (POST /v1/verify/bulk with an Idempotency-Key: the front door, the sealing of 100,000 addresses, one transaction
 //     of RecordKeyedJob), whose rows were written seconds earlier and have neither statistics nor hint bits;
-//   - autovacuum running (it is left ON here, and nothing calls ANALYZE);
+//   - STALE STATISTICS (round 4, which the platform's proof named as the cause of the 45 s): the tables were analysed while they held only an earlier stage's small job, and the
+//     100,000-row job arrives after that with no analyse since (autovacuum is switched OFF for them: in a real run the next autoanalyze is a minute away), under a 10 s statement_timeout
+//     on every connection, so a statement that goes quadratic is cancelled and FAILS the test;
 //   - a REAL drainer, claiming with the production batch of 10 and checking each item (here a fixture that takes 20 ms), so rows are leased, settled and gated while the
 //     sweep runs;
 //   - the platform reading GET /v1/jobs/{id} every second for the whole life of the job, each read a join over the job's 100,000 rows;
@@ -80,17 +82,77 @@ func TestPGCancel_TheRealShape_AKeyedBulkJobWithADrainerAndAPoller_IsCancelledAn
 	lines := captureCancelLog(t)
 	ctx := context.Background()
 	b := &bulkCancelEnv{}
-	{
-		dsn := testpg.Scratch(t, 0) // autovacuum is left at its default (ON) and nothing analyses the tables
-		pg, err := store.OpenPG(ctx, dsn)
+	dsn := testpg.Scratch(t, 0)
+	const owner = "0b0f4f2a-6d3c-4c53-9f3b-1b6a2c9d7e88"
+	b.bearer = "real-shape-" + time.Now().UTC().Format("150405.000000000")
+
+	// THE STARTING CONDITION (round 4): STALE STATISTICS. An earlier stage of the platform's run had already used the database: a small job went through the front door and
+	// finished, and the tables were analysed while they held only that. Autovacuum is then switched OFF for them (in a real run the next autoanalyze is a minute away; here it
+	// never comes), and the database carries a 10 s statement_timeout for every connection opened after this point, so a statement that goes quadratic is CANCELLED and fails
+	// the test with SQLSTATE 57014 instead of hanging it. The 100,000-row job then arrives, and nothing analyses the tables again.
+	func() {
+		pg0, err := store.OpenPG(ctx, dsn)
 		if err != nil {
 			t.Fatalf("OpenPG(scratch): %v", err)
 		}
-		t.Cleanup(pg.Close)
-		const owner = "0b0f4f2a-6d3c-4c53-9f3b-1b6a2c9d7e88"
-		b.pg = pg
-		b.bearer = "real-shape-" + time.Now().UTC().Format("150405.000000000")
-		seedTenantKey(t, pg, b.bearer, "caller_real_shape", owner)
+		defer pg0.Close()
+		seedTenantKey(t, pg0, b.bearer, "caller_real_shape", owner)
+		srv0, _ := tenancyServer(t, pg0, time.Now().UTC())
+		var early strings.Builder
+		early.WriteString(`{"caller_ref":"earlier-stage","addresses":[`)
+		for i := 0; i < 20; i++ {
+			if i > 0 {
+				early.WriteByte(',')
+			}
+			fmt.Fprintf(&early, `"early%d@e%d.example.com"`, i, i)
+		}
+		early.WriteString(`]}`)
+		ereq := httptest.NewRequest(http.MethodPost, "/v1/verify/bulk", strings.NewReader(early.String()))
+		ereq.Header.Set("Authorization", "Bearer "+b.bearer)
+		ereq.Header.Set("Idempotency-Key", "earlier-stage-"+time.Now().UTC().Format("150405.000000000"))
+		erec := httptest.NewRecorder()
+		srv0.Handler().ServeHTTP(erec, ereq)
+		if erec.Code != http.StatusAccepted {
+			t.Fatalf("the earlier stage's job: %d %s", erec.Code, truncate(erec.Body.String(), 300))
+		}
+		for _, stmt := range []string{
+			`UPDATE verify.work_items SET status = 'cancelled', settled_at = now(), addr_ciphertext = NULL`, // the earlier job is finished: nothing of it is claimable
+			`ANALYZE verify.work_items, verify.job_rows, verify.verifications, verify.jobs`,
+			`ALTER TABLE verify.work_items SET (autovacuum_enabled = false)`,
+			`ALTER TABLE verify.job_rows SET (autovacuum_enabled = false)`,
+			`ALTER TABLE verify.verifications SET (autovacuum_enabled = false)`,
+			`ALTER TABLE verify.jobs SET (autovacuum_enabled = false)`,
+		} {
+			if _, err := pg0.Pool().Exec(ctx, stmt); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		var db string
+		if err := pg0.Pool().QueryRow(ctx, `SELECT current_database()`).Scan(&db); err != nil {
+			t.Fatalf("current_database: %v", err)
+		}
+		if _, err := pg0.Pool().Exec(ctx, `ALTER DATABASE "`+db+`" SET statement_timeout = '10s'`); err != nil {
+			t.Fatalf("ALTER DATABASE SET statement_timeout: %v", err)
+		}
+		var reltuples float32
+		var relpages int32
+		if err := pg0.Pool().QueryRow(ctx, `SELECT reltuples, relpages FROM pg_class WHERE oid = 'verify.work_items'::regclass`).Scan(&reltuples, &relpages); err != nil {
+			t.Fatalf("read pg_class: %v", err)
+		}
+		if reltuples < 1 || reltuples > 1000 || relpages > 10 {
+			t.Fatalf("the fixture: work_items was analysed at %v tuples on %d page(s), want a handful of rows on a page or two", reltuples, relpages)
+		}
+		t.Logf("REAL SHAPE: work_items analysed at %v tuples on %d page(s), autovacuum off, statement_timeout 10s for every connection opened from here", reltuples, relpages)
+	}()
+	pg, err := store.OpenPG(ctx, dsn) // opened AFTER the ALTER DATABASE: its connections carry the 10 s timeout
+	if err != nil {
+		t.Fatalf("OpenPG(scratch): %v", err)
+	}
+	t.Cleanup(pg.Close)
+	b.pg = pg
+	var stmtTimeout string
+	if err := pg.Pool().QueryRow(ctx, `SHOW statement_timeout`).Scan(&stmtTimeout); err != nil || stmtTimeout != "10s" {
+		t.Fatalf("the store under test runs with statement_timeout = %q (err %v), want 10s", stmtTimeout, err)
 	}
 	srv, cipher := tenancyServer(t, b.pg, time.Now().UTC())
 	b.srv = srv

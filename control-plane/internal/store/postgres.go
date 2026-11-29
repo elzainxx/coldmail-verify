@@ -855,76 +855,82 @@ RETURNING id`
 // RecordJob (the job, its input rows and the LOG rows of its malformed rows, in one transaction) is in
 // postgres_jobs.go, with the statement builders it is made of.
 
-// dequeueReadySQL is the claim, as ONE statement. THE SHAPE IS THE POINT (ADR-0025, "the claim's shape"): the rows to lease are chosen and locked ONCE, in a
-// MATERIALIZED common table expression, and the UPDATE joins to that fixed list. It used to read `UPDATE ... WHERE id IN (SELECT ... ORDER BY ... FOR UPDATE
-// SKIP LOCKED LIMIT n)`, and with no usable statistics on the table (a bulk load that autovacuum has not analysed yet, which is exactly what a 100,000-row job is)
-// the planner turned that into a nested-loop semi join that RE-EXECUTES the subquery for every row of the outer scan: about 100,000 executions of
-// Limit / LockRows, each locking more rows, for tens of seconds, while the transaction held every lock it had taken. A MATERIALIZED CTE is evaluated once
-// whatever plan the planner chooses for the join around it, because the join reads the stored result: the statement is correct and fast with or without
-// statistics. (Postgres 12 added the keyword.)
+// dequeueReadySQL is the claim, as ONE statement. THE SHAPE IS THE POINT (ADR-0025, "the claim's shape" and amendment 3): the rows to lease are chosen and locked ONCE, in an
+// uncorrelated ARRAY(subselect) (an InitPlan), and the table is reached through `id = ANY(that array)`: there is NO JOIN between the picked set and the table for the planner
+// to get wrong.
 //
-// Every predicate of the old statement is kept: the status filter (in the CTE that locks and again on the UPDATE, re-checked on the locked row version), not_before,
-// the job-level cancel exclusion (`NOT EXISTS ... cancelled_at IS NOT NULL`, in the same statement as the lease), the ORDER BY that spreads the claim across
-// domains, SKIP LOCKED and the LIMIT. The returned rows are in no guaranteed order, as before.
+// It has had three shapes, each fixing the last one's hazard and each found by a runner. `UPDATE ... WHERE id IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED)` was planned as a
+// nested-loop semi join that re-executed the subquery per outer row (round 2). `WITH picked AS MATERIALIZED (...) UPDATE ... FROM picked WHERE w.id = picked.id` chooses the
+// rows once but still leaves the planner to choose HOW to join `picked` to the table, and on a table with stale statistics it chose a nested loop with a sequential scan: one
+// scan per picked row (round 4; with 10 picked rows that is 10 scans of the table, with the sweep's 5,000 it is 5,000). This shape cannot: the array is evaluated once and the
+// lookup is a primary-key probe per id (and DequeueReady runs the statement with the plan guard on, so a sequential scan is not an option the planner believes in).
+//
+// Every predicate of the old statements is kept: the status filter (in the subselect that locks and again on the UPDATE, re-checked on the locked row version), not_before,
+// the job-level cancel exclusion (`NOT EXISTS ... cancelled_at IS NOT NULL`, in the same statement as the lease), the ORDER BY that spreads the claim across domains,
+// SKIP LOCKED and the LIMIT. The returned rows are in no guaranteed order, as before.
 const dequeueReadySQL = `
-WITH picked AS MATERIALIZED (
+UPDATE verify.work_items SET status='in_flight', locked_by=$2, locked_at=$3
+WHERE id = ANY(ARRAY(
   SELECT w.id FROM verify.work_items w
   WHERE w.status IN ('ready','waiting_retry') AND w.not_before <= $3
     AND NOT EXISTS (SELECT 1 FROM verify.jobs j WHERE j.id = w.job_id AND j.cancelled_at IS NOT NULL)
   ORDER BY w.domain, w.not_before
   FOR UPDATE OF w SKIP LOCKED
-  LIMIT $1
-)
-UPDATE verify.work_items w SET status='in_flight', locked_by=$2, locked_at=$3
-FROM picked
-WHERE w.id = picked.id AND w.status IN ('ready','waiting_retry')
-RETURNING w.id, w.idempotency_key, COALESCE(w.job_id::text,''), w.domain, w.email_hash, w.policy_key,
-          w.policy_version, w.config_fingerprint, w.status, w.attempt, w.not_before, w.addr_ciphertext,
-          w.created_at`
+  LIMIT $1))
+  AND status IN ('ready','waiting_retry')
+RETURNING id, idempotency_key, COALESCE(job_id::text,''), domain, email_hash, policy_key,
+          policy_version, config_fingerprint, status, attempt, not_before, addr_ciphertext,
+          created_at`
 
 // DequeueReady leases up to `limit` ready items with FOR UPDATE SKIP LOCKED in group-by-domain
-// order (§6.2). The CTE locks the chosen rows (once: see dequeueReadySQL); the UPDATE stamps the lease. ORDER
+// order (§6.2). The ARRAY subselect locks the chosen rows (once: see dequeueReadySQL); the UPDATE stamps the lease. ORDER
 // BY domain, not_before spreads across domains (a domain's items cluster, so distinct domains
-// interleave) while draining the oldest-due first within a domain.
+// interleave) while draining the oldest-due first within a domain. The statement runs in a transaction with the plan guard on (plan_guard.go).
 //
 // CANCELLATION (0020). An item of a CANCELLED job is excluded BY THE SAME STATEMENT that leases, in two independent ways, so no interleaving of a
 // cancel and a claim can hand one out after the cancel committed:
 //
 //   - its own status: a cancel moves every ready / waiting_retry item of the job to `cancelled`, and the predicate `status IN ('ready','waiting_retry')`
-//     (in the CTE that locks the rows AND repeated on the UPDATE that leases them) cannot match it;
-//   - its job: `NOT EXISTS (... jobs ... cancelled_at IS NOT NULL)` in the CTE, so an item that is somehow still ready or waiting_retry in a
+//     (in the subselect that locks the rows AND repeated on the UPDATE that leases them) cannot match it;
+//   - its job: `NOT EXISTS (... jobs ... cancelled_at IS NOT NULL)` in the subselect, so an item that is somehow still ready or waiting_retry in a
 //     cancelled job (it must not exist by the protocol; this is the belt) is never leased either.
 //
 // A claim whose snapshot predates the cancel's commit and that races it for an item's row lock either takes the lock first (the item is leased
 // BEFORE the cancel committed: the cancel then skips it, it is "in flight", and the drainer's gate stops it before a probe if the cancel has committed
-// by then) or finds the row already `cancelled` once the cancel releases it (the CTE's predicate is re-checked on the locked row version).
+// by then) or finds the row already `cancelled` once the cancel releases it (the subselect's predicate is re-checked on the locked row version).
 func (p *PG) DequeueReady(ctx context.Context, workerID string, limit int, now time.Time) ([]WorkItemRow, error) {
 	if limit <= 0 {
 		limit = 10
 	}
-	rows, err := p.pool.Query(ctx, dequeueReadySQL, limit, workerID, now.UTC())
-	if err != nil {
-		return nil, fmt.Errorf("store: dequeue: %w", err)
-	}
-	defer rows.Close()
 	var out []WorkItemRow
-	for rows.Next() {
-		var w WorkItemRow
-		var addrCT []byte
-		if err := rows.Scan(
-			&w.ID, &w.IdempotencyKey, &w.JobID, &w.Domain, &w.EmailHash, &w.PolicyKey,
-			&w.PolicyVersion, &w.ConfigFingerprint, &w.Status, &w.Attempt, &w.NotBefore, &addrCT,
-			&w.CreatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("store: dequeue scan: %w", err)
+	err := p.guarded(ctx, true, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, dequeueReadySQL, limit, workerID, now.UTC())
+		if err != nil {
+			return fmt.Errorf("store: dequeue: %w", err)
 		}
-		w.AddrCiphertext = addrCT
-		w.LockedBy = workerID
-		w.LockedAt = now.UTC()
-		out = append(out, w)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: dequeue rows: %w", err)
+		defer rows.Close()
+		for rows.Next() {
+			var w WorkItemRow
+			var addrCT []byte
+			if err := rows.Scan(
+				&w.ID, &w.IdempotencyKey, &w.JobID, &w.Domain, &w.EmailHash, &w.PolicyKey,
+				&w.PolicyVersion, &w.ConfigFingerprint, &w.Status, &w.Attempt, &w.NotBefore, &addrCT,
+				&w.CreatedAt,
+			); err != nil {
+				return fmt.Errorf("store: dequeue scan: %w", err)
+			}
+			w.AddrCiphertext = addrCT
+			w.LockedBy = workerID
+			w.LockedAt = now.UTC()
+			out = append(out, w)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("store: dequeue rows: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -944,6 +950,10 @@ func (p *PG) SettleWorkItem(ctx context.Context, itemID, workerID, terminal stri
 		return fmt.Errorf("store: settle begin: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // rollback after commit is a no-op
+	// The plan must not depend on the statistics of the queue table (plan_guard.go): the CAS below is a primary-key probe, and stays one.
+	if _, err := tx.Exec(ctx, planGuardSQL); err != nil {
+		return fmt.Errorf("store: settle plan guard: %w", err)
+	}
 
 	// (2 first — do the CAS BEFORE the LOG insert so a lost lease costs no wasted INSERT work and,
 	// critically, so a zero-row CAS returns ErrLeaseLost with NOTHING written. verification_id is
@@ -998,6 +1008,9 @@ func (p *PG) RequeueWorkItem(ctx context.Context, itemID, workerID string, notBe
 		return fmt.Errorf("store: requeue begin: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	if _, err := tx.Exec(ctx, planGuardSQL); err != nil {
+		return fmt.Errorf("store: requeue plan guard: %w", err)
+	}
 
 	// attempt=attempt+CASE: a capacity wait (rate_limited/no-eligible) must NOT burn the greylist
 	// retry budget (§4.6/OQ-P5-7) → bumpAttempt=false; a provider-transient bumps.
@@ -1050,6 +1063,9 @@ RETURNING id::text`
 		return 0, fmt.Errorf("store: reclaim leases begin: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // rollback after commit is a no-op
+	if _, err := tx.Exec(ctx, planGuardSQL); err != nil {
+		return 0, fmt.Errorf("store: reclaim leases plan guard: %w", err)
+	}
 	rows, err := tx.Query(ctx, q, cutoff, now.UTC())
 	if err != nil {
 		return 0, fmt.Errorf("store: reclaim leases: %w", err)
@@ -1202,12 +1218,15 @@ func (p *PG) JobCompletion(ctx context.Context, jobID, ownerUserID string) (bool
 	// counter bumped per work item cannot say how many ROWS a work item answers, and one that the enqueue
 	// order could outrun is how a pending count gets stuck above zero.
 	var settled int
-	if err := p.pool.QueryRow(ctx, `
+	// A join of every row of the job to its work item: guarded, so its plan does not depend on the statistics (plan_guard.go).
+	if err := p.guarded(ctx, false, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
 SELECT count(*)::int
 FROM verify.job_rows r
 LEFT JOIN verify.work_items w ON w.id = r.work_item_id
 WHERE r.job_id = $1 AND (r.malformed OR w.status IN ('settled','dead'))`,
-		jobID).Scan(&settled); err != nil {
+			jobID).Scan(&settled)
+	}); err != nil {
 		return false, 0, 0, fmt.Errorf("store: job completion settled rows: %w", err)
 	}
 	var complete bool
@@ -1275,30 +1294,38 @@ WHERE r.job_id = $1
   AND (r.malformed OR w.status = 'cancelled' OR (w.status IN ('settled','dead') AND w.verification_id IS NOT NULL))
 ORDER BY r.ordinal
 LIMIT $4`
-	rows, err := p.pool.Query(ctx, q, jobID, nullStr(ownerUserID), after, limit+1) // +1 to learn whether another page exists
-	if err != nil {
-		return nil, "", fmt.Errorf("store: list job results: %w", err)
-	}
-	defer rows.Close()
+	// A page is the first rows of an ordered walk of the job's rows, each probed against its work item and its verdict: it must cost the size of the page, not the size of
+	// the job or of the tables it joins, whatever the statistics say, so it runs with the plan guard on (plan_guard.go): ordered index scan, nested-loop probes, no hash build.
 	var out []WorkItemResult
-	for rows.Next() {
-		var r WorkItemResult
-		var v VerificationRow
-		var flagsJSON, signalsJSON []byte
-		if err := rows.Scan(
-			&r.Ordinal, &r.ItemID, &r.Malformed, &r.DuplicateOf, &r.WorkItemID, &r.EmailHash,
-			&v.ID, &v.Status, &v.Reason, &v.Confidence, &v.Recommendation, &flagsJSON, &signalsJSON,
-			&v.MXProvider, &v.Domain, &v.PolicyKey, &v.PolicyVersion, &v.APIVersion, &r.Cancelled,
-		); err != nil {
-			return nil, "", fmt.Errorf("store: list job results scan: %w", err)
+	err := p.guarded(ctx, false, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, q, jobID, nullStr(ownerUserID), after, limit+1) // +1 to learn whether another page exists
+		if err != nil {
+			return fmt.Errorf("store: list job results: %w", err)
 		}
-		_ = json.Unmarshal(flagsJSON, &v.Flags)
-		_ = json.Unmarshal(signalsJSON, &v.Signals)
-		r.Verdict = v
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, "", fmt.Errorf("store: list job results rows: %w", err)
+		defer rows.Close()
+		for rows.Next() {
+			var r WorkItemResult
+			var v VerificationRow
+			var flagsJSON, signalsJSON []byte
+			if err := rows.Scan(
+				&r.Ordinal, &r.ItemID, &r.Malformed, &r.DuplicateOf, &r.WorkItemID, &r.EmailHash,
+				&v.ID, &v.Status, &v.Reason, &v.Confidence, &v.Recommendation, &flagsJSON, &signalsJSON,
+				&v.MXProvider, &v.Domain, &v.PolicyKey, &v.PolicyVersion, &v.APIVersion, &r.Cancelled,
+			); err != nil {
+				return fmt.Errorf("store: list job results scan: %w", err)
+			}
+			_ = json.Unmarshal(flagsJSON, &v.Flags)
+			_ = json.Unmarshal(signalsJSON, &v.Signals)
+			r.Verdict = v
+			out = append(out, r)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("store: list job results rows: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, "", err
 	}
 	nextCursor := ""
 	if len(out) > limit {

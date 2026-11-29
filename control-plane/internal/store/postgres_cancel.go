@@ -82,24 +82,27 @@ func (p *PG) SetCancelSweep(budget time.Duration, chunk int) {
 
 // cancelSweepChunkSQL moves up to $3 not-yet-claimed work items of the job to `cancelled`: terminal, free (no verdict, no LOG row), plaintext purged (DR-4,
 // exactly as the settlement purges it), lease cleared. ready and waiting_retry are exactly the statuses a claim can lease; in_flight is deliberately not
-// matched (an item already leased finishes and settles). The rows are chosen and locked by the CTE (SKIP LOCKED: a row a claim holds is left to it, and the
+// matched (an item already leased finishes and settles). The rows are chosen and locked by the ARRAY subselect (SKIP LOCKED: a row a claim holds is left to it, and the
 // sweep never queues behind the drainer), the same shape as the claim itself (dequeueReadySQL); the status predicate is re-checked on the locked row version by
-// the UPDATE. One statement is one transaction: a chunk either commits whole or not at all.
+// the UPDATE. Each chunk is its own transaction (it runs in `guarded`, with the plan guard on): a chunk either commits whole or not at all.
 //
-// THE CTE IS MATERIALIZED, ON PURPOSE. The first version of this statement was `UPDATE ... WHERE id IN (SELECT ... FOR UPDATE SKIP LOCKED LIMIT n)`, and a table
-// with no fresh statistics (a bulk load not yet analysed) makes the planner re-run that subquery once per outer row, quadratically, holding every lock it takes.
-// A MATERIALIZED CTE is evaluated once whatever the planner does around it (the claim is where this was found: see dequeueReadySQL and ADR-0025).
+// THE SHAPE HAS HAD THREE FORMS, each found by a runner (ADR-0025 and plan_guard.go):
+//
+//   - `WHERE id IN (SELECT ... FOR UPDATE SKIP LOCKED LIMIT n)`: re-run once per outer row on a table with no fresh statistics (found with the claim, round 2);
+//   - `WITH picked AS MATERIALIZED (...) UPDATE ... FROM picked WHERE w.id = picked.id`: the rows are chosen once, but HOW picked is joined to the table is the planner's, and
+//     with stale statistics (a table analysed while nearly empty, then bulk-loaded) it chose a nested loop with a sequential scan of the 100,000-row table PER PICKED ROW:
+//     one chunk of 5,000 ran for more than 45 s on one CPU, the same statement 144 ms a few seconds after autoanalyze (round 4);
+//   - this one: the picked ids are an ARRAY(subselect), evaluated once, and the table is reached through `id = ANY(array)`: no join for the planner to get wrong, a
+//     primary-key probe per id, linear in the chunk whatever the statistics say.
 const cancelSweepChunkSQL = `
-WITH picked AS MATERIALIZED (
+UPDATE verify.work_items
+SET status = 'cancelled', settled_at = now(), addr_ciphertext = NULL, locked_by = NULL, locked_at = NULL, last_reason = $2
+WHERE id = ANY(ARRAY(
   SELECT w.id FROM verify.work_items w
   WHERE w.job_id = $1 AND w.status IN ('ready', 'waiting_retry')
   FOR UPDATE OF w SKIP LOCKED
-  LIMIT $3
-)
-UPDATE verify.work_items w
-SET status = 'cancelled', settled_at = now(), addr_ciphertext = NULL, locked_by = NULL, locked_at = NULL, last_reason = $2
-FROM picked
-WHERE w.id = picked.id AND w.status IN ('ready', 'waiting_retry')`
+  LIMIT $3))
+  AND status IN ('ready', 'waiting_retry')`
 
 // cancelledJobsWithWorkSQL lists the cancelled jobs that still hold unclaimed work items, oldest cancel first. A job whose cancel is complete (every
 // unclaimed row swept) is not in it.
@@ -118,11 +121,20 @@ UPDATE verify.work_items w
 SET status = 'cancelled', settled_at = now(), addr_ciphertext = NULL, locked_by = NULL, locked_at = NULL, last_reason = $3
 FROM verify.jobs j
 WHERE w.id = $1 AND w.locked_by = $2 AND w.status = 'in_flight' AND j.id = w.job_id AND j.cancelled_at IS NOT NULL`
-	tag, err := p.pool.Exec(ctx, q, itemID, workerID, vocab.ReasonCancelledByCaller)
+	// One row by primary key joined to its job by primary key: guarded (plan_guard.go) so that stays true whatever the statistics of the table say.
+	var released bool
+	err := p.guarded(ctx, true, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, q, itemID, workerID, vocab.ReasonCancelledByCaller)
+		if err != nil {
+			return err
+		}
+		released = tag.RowsAffected() == 1
+		return nil
+	})
 	if err != nil {
 		return false, fmt.Errorf("store: release cancelled work item: %w", err)
 	}
-	return tag.RowsAffected() == 1, nil
+	return released, nil
 }
 
 // foldRequeuedIntoCancelled is the second half of every transition that returns a work item to the queue (RequeueWorkItem, ReclaimExpiredLeases),
@@ -132,6 +144,11 @@ WHERE w.id = $1 AND w.locked_by = $2 AND w.status = 'in_flight' AND j.id = w.job
 func foldRequeuedIntoCancelled(ctx context.Context, tx pgx.Tx, ids []string) error {
 	if len(ids) == 0 {
 		return nil
+	}
+	// Both statements below join the listed items to jobs: for the rest of this transaction the planner probes indexes and builds and scans nothing (plan_guard.go), so a
+	// requeue or a reclaim costs the size of its list, however stale the statistics of the 100,000-row table it touches.
+	if _, err := tx.Exec(ctx, planGuardSQL); err != nil {
+		return fmt.Errorf("store: requeue: plan guard: %w", err)
 	}
 	// Lock the jobs. A statement of its own, so that the statement below starts after the lock was granted and therefore sees a cancel that committed
 	// while we waited (read committed gives each statement its own snapshot).
