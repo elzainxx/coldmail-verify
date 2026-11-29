@@ -103,6 +103,44 @@ type Deps struct {
 	// and the reclaim sweep (which is also paused) put it back — a pause that quietly damages the
 	// queue instead of freezing it.
 	Paused func() bool
+
+	// Tunables, when set, is read at every tick and at every item's decision INSTEAD of the static Backoff, MaxAttempts, MaxRetryAge, ErrorMaxAttempts, BatchSize and IdlePoll
+	// above: the operator API reloads them without a restart (ADR-0026), and a decision must see the values in force NOW. The lease TTL and the SMTP deadline are NOT in it on
+	// purpose: the lease must always exceed the deadline (GAP-37) and both are fixed when the drainer is built. nil means the static fields are the values.
+	Tunables func() Tunables
+}
+
+// Tunables are the drain dials that can change while the process runs.
+type Tunables struct {
+	Backoff          Backoff
+	MaxAttempts      int
+	MaxRetryAge      time.Duration
+	ErrorMaxAttempts int
+	BatchSize        int
+	IdlePoll         time.Duration
+}
+
+// tun returns the values this decision uses: the live ones when an accessor is wired (with the same floors NewDrainer applies, so a live value can never make the loop spin, lease
+// nothing forever or retry without a ceiling), else the static fields.
+func (dr *Drainer) tun() Tunables {
+	t := Tunables{Backoff: dr.d.Backoff, MaxAttempts: dr.d.MaxAttempts, MaxRetryAge: dr.d.MaxRetryAge, ErrorMaxAttempts: dr.d.ErrorMaxAttempts, BatchSize: dr.d.BatchSize, IdlePoll: dr.d.IdlePoll}
+	if dr.d.Tunables == nil {
+		return t
+	}
+	t = dr.d.Tunables()
+	if t.ErrorMaxAttempts <= 0 {
+		t.ErrorMaxAttempts = DefaultErrorMaxAttempts
+	}
+	if t.BatchSize <= 0 {
+		t.BatchSize = 10
+	}
+	if t.IdlePoll <= 0 {
+		t.IdlePoll = 2 * time.Second
+	}
+	if t.MaxAttempts <= 0 && t.MaxRetryAge <= 0 { // §4.5: an item always has a retry ceiling
+		t.MaxAttempts, t.MaxRetryAge = dr.d.MaxAttempts, dr.d.MaxRetryAge
+	}
+	return t
 }
 
 // Drainer is the background work-item loop. Single-brain (FOR UPDATE SKIP LOCKED, no broker —
@@ -162,7 +200,7 @@ func NewDrainer(d Deps) (*Drainer, error) {
 // each item. It is the ONLY writer of work-item transitions on this brain (single-brain). Errors
 // are logged and the loop continues (a transient store error must not wedge the queue).
 func (dr *Drainer) Run(ctx context.Context) {
-	log.Printf("queue drainer: starting (worker=%s lease_ttl=%s batch=%d)", dr.d.WorkerID, dr.d.LeaseTTL, dr.d.BatchSize)
+	log.Printf("queue drainer: starting (worker=%s lease_ttl=%s batch=%d)", dr.d.WorkerID, dr.d.LeaseTTL, dr.tun().BatchSize)
 	for {
 		select {
 		case <-ctx.Done():
@@ -175,7 +213,7 @@ func (dr *Drainer) Run(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(dr.d.IdlePoll):
+			case <-time.After(dr.tun().IdlePoll):
 			}
 		}
 	}
@@ -219,7 +257,7 @@ func (dr *Drainer) tick(ctx context.Context) bool {
 		dr.lastReclaim = now
 	}
 
-	items, err := dr.d.Store.DequeueReady(ctx, dr.d.WorkerID, dr.d.BatchSize, now)
+	items, err := dr.d.Store.DequeueReady(ctx, dr.d.WorkerID, dr.tun().BatchSize, now)
 	if err != nil {
 		log.Printf("queue drainer: dequeue error: %v", err)
 		return false
@@ -292,6 +330,7 @@ func (dr *Drainer) drainOne(ctx context.Context, it store.WorkItemRow) {
 // table in the P5 spec §4/§8.3. Every branch's store call is a CAS on (id, locked_by=<me>,
 // status='in_flight'); an ErrLeaseLost means a reclaim already re-owned the item — we discard.
 func (dr *Drainer) apply(ctx context.Context, it store.WorkItemRow, out orchestrator.QueueOutcome, addr string, def *policy.Definition) {
+	tun := dr.tun() // one consistent set for this item's decision (ADR-0026: reloadable without a restart)
 	now := dr.now()
 	switch out.Class {
 	case orchestrator.QSettled:
@@ -306,12 +345,12 @@ func (dr *Drainer) apply(ctx context.Context, it store.WorkItemRow, out orchestr
 		// is itself an honest terminal unknown, NEVER invalid). At exhaustion (the give-up path), P6
 		// offers the retry-exhausted-greylisted residue (§4.1c) to the fallback for ONE rented answer.
 		age := now.Sub(it.CreatedAt)
-		if Exhausted(it.Attempt+1, dr.d.MaxAttempts, age, dr.d.MaxRetryAge) {
+		if Exhausted(it.Attempt+1, tun.MaxAttempts, age, tun.MaxRetryAge) {
 			out = dr.d.Compute.EscalateExhausted(ctx, addr, def, out, it.JobID, it.ID)
 			dr.settle(ctx, it, "dead", out)
 			return
 		}
-		due := now.Add(dr.d.Backoff.NextGreylist(it.Attempt, out.RetryHintS))
+		due := now.Add(tun.Backoff.NextGreylist(it.Attempt, out.RetryHintS))
 		dr.requeue(ctx, it, due, out.LastReason, true /* bump attempt */)
 
 	case orchestrator.QRateLimited, orchestrator.QNoEligibleNode:
@@ -320,7 +359,7 @@ func (dr *Drainer) apply(ctx context.Context, it store.WorkItemRow, out orchestr
 		// burn the greylist retry budget). It is still bounded by max_retry_age so it can't linger
 		// forever — if the pool never recovers the item eventually settles the honest cheap verdict.
 		age := now.Sub(it.CreatedAt)
-		if dr.d.MaxRetryAge > 0 && age >= dr.d.MaxRetryAge {
+		if tun.MaxRetryAge > 0 && age >= tun.MaxRetryAge {
 			// Give up waiting for capacity → settle the cheap/degraded verdict compute produced
 			// (risky/plausible + smtp_skipped_reason). Terminal, honest, Door-4-clean. At this give-up
 			// point P6 offers the gave-up-capacity residue (§4.1d) to the fallback for a rented answer.
@@ -328,7 +367,7 @@ func (dr *Drainer) apply(ctx context.Context, it store.WorkItemRow, out orchestr
 			dr.settle(ctx, it, "dead", out)
 			return
 		}
-		due := now.Add(dr.d.Backoff.NextRateWait())
+		due := now.Add(tun.Backoff.NextRateWait())
 		dr.requeue(ctx, it, due, out.LastReason, false /* capacity wait: no bump */)
 	}
 }
@@ -379,13 +418,14 @@ func (dr *Drainer) requeue(ctx context.Context, it store.WorkItemRow, due time.T
 // bumped by the requeue): the failure that is the ErrorMaxAttempts-th settles the item instead (settleErrorCapped); every earlier one
 // requeues on the same short wait as before. Nothing is fabricated: the settled verdict is an unknown that says it is our failure.
 func (dr *Drainer) errorRetry(ctx context.Context, it store.WorkItemRow, reason string) {
-	if it.Attempt+1 >= dr.d.ErrorMaxAttempts {
+	tun := dr.tun()
+	if it.Attempt+1 >= tun.ErrorMaxAttempts {
 		dr.settleErrorCapped(ctx, it, reason)
 		return
 	}
 	now := dr.now()
-	due := now.Add(dr.d.Backoff.NextRateWait())
-	if dr.d.MaxRetryAge > 0 && now.Sub(it.CreatedAt) >= dr.d.MaxRetryAge {
+	due := now.Add(tun.Backoff.NextRateWait())
+	if tun.MaxRetryAge > 0 && now.Sub(it.CreatedAt) >= tun.MaxRetryAge {
 		// Past the wait window with no computable verdict — release the lease back to ready so the next tick retries now (the cap, not
 		// the wait, is what bounds the item); we do NOT fabricate a verdict here (harden-toward-unknown).
 		due = now
@@ -397,11 +437,12 @@ func (dr *Drainer) errorRetry(ctx context.Context, it store.WorkItemRow, reason 
 // never cached, through the same CAS settle path as every other terminal (so it appears in the job's results and the job can complete).
 // Terminal "dead": the retry budget is spent, exactly like a retry-exhausted greylist.
 func (dr *Drainer) settleErrorCapped(ctx context.Context, it store.WorkItemRow, reason string) {
+	tun := dr.tun()
 	out, err := ErrorCappedOutcome(it, dr.now(), reason)
 	if err != nil {
 		// Cannot even build the row (id generation failed): leave the item to the next tick rather than lose it or fabricate a verdict.
 		log.Printf("queue drainer: item %s reached the error cap but its settle row could not be built (%v); will retry", it.ID, err)
-		dr.requeue(ctx, it, dr.now().Add(dr.d.Backoff.NextRateWait()), reason, false)
+		dr.requeue(ctx, it, dr.now().Add(tun.Backoff.NextRateWait()), reason, false)
 		return
 	}
 	log.Printf("queue drainer: item %s failed %d times (last: %s) — settling unknown/unknown_error (failure_origin=own, error_capped)", it.ID, it.Attempt+1, reason)

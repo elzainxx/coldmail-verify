@@ -52,6 +52,10 @@ CANARY_VENDOR="canaryVENDORKEY00006"
 CANARY_ZEROBOUNCE="canaryZEROBOUNCEKEY09"   # the ZeroBounce key, read from the variable TM_EXTERNAL_ZEROBOUNCE_KEY_ENV names (default ZEROBOUNCE_API_KEY)
 CANARY_QUEUEKEY="canaryQUEUEADDRKEY07"
 CANARY_QUEUEPREV="canaryQUEUEPREVKEY08"
+# ADR-0026: the operator API's key HASH list. It must parse (a malformed list stops the process at start), so this canary is 64 hexadecimal characters; the log must still never carry it.
+CANARY_OPERATORHASH="$(printf 'ca%.0s' $(seq 1 32))"
+# ADR-0026: the operator API's key HASH list. It must parse (a malformed list stops the process at start), so the canary is 64 hex characters; the log must still never carry it.
+CANARY_OPERATORHASH="$(printf 'ca%.0s' $(seq 1 32))"
 
 # Port 1 on loopback for the DSN host: refused instantly, no DNS, no hang — and the malformed
 # pool_max_conns forces the PARSE-stage error, which is the stage whose message carries the DSN.
@@ -75,6 +79,7 @@ env \
   TM_EXTERNAL_DAILY_SPEND_CAP="10" \
   TM_QUEUE_ADDR_KEY="$CANARY_QUEUEKEY" \
   TM_QUEUE_ADDR_KEY_PREV="$CANARY_QUEUEPREV" \
+  TM_OPERATOR_KEY_HASHES="$CANARY_OPERATORHASH" \
   "$BIN" >"$LOG" 2>&1 &
 pid=$!
 # Give it time to load config, load secrets, fail the store open, and reach "listening".
@@ -133,6 +138,7 @@ check "$CANARY_VENDOR"    "the legacy vendor key variable (TM_VENDOR_KEYS: no lo
 check "$CANARY_ZEROBOUNCE" "the ZeroBounce API key (ZEROBOUNCE_API_KEY)"
 check "$CANARY_QUEUEKEY"  "the P5 queue at-rest key (TM_QUEUE_ADDR_KEY)"
 check "$CANARY_QUEUEPREV" "the rotation-overlap queue key (TM_QUEUE_ADDR_KEY_PREV)"
+check "$CANARY_OPERATORHASH" "the operator key hash list (TM_OPERATOR_KEY_HASHES)"
 
 if [ "$fail" -ne 0 ]; then
   echo "--- boot log ---"; cat "$LOG"

@@ -106,6 +106,9 @@ func (m *MemStore) JobStatusSnapshot(_ context.Context, jobID, ownerUserID strin
 		logByID[r.ID] = r
 	}
 	snap := JobSnapshot{Job: j, Complete: complete}
+	if !j.CancelledAt.IsZero() {
+		snap.Unswept = m.unsweptLocked(jobID) // ADR-0025: only a cancelled job has rows its cancel has yet to sweep
+	}
 	snap.Totals.ByStatus = map[string]int{
 		string(vocab.StatusValid): 0, string(vocab.StatusInvalid): 0, string(vocab.StatusRisky): 0, string(vocab.StatusUnknown): 0,
 	}

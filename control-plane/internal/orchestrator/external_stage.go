@@ -49,6 +49,26 @@ type ExternalDeps struct {
 
 	// Now anchors the budget windows + breaker cooldown (injected for deterministic tests).
 	Now func() time.Time
+
+	// Live, when set, is read at every escalation decision INSTEAD of Budget, Breaker and GloballyDisabled above: the operator API reloads the spend caps, the breaker and the
+	// global fallback kill without a restart (ADR-0026), and a decision must see the values in force NOW, never the ones read at start. nil means the static fields are the values
+	// (every ExternalDeps a test builds by hand, and buildExternalWith's own result).
+	Live func() ExternalLive
+}
+
+// ExternalLive is what runExternal reads per decision.
+type ExternalLive struct {
+	Budget           external.Budget
+	Breaker          external.BreakerParams
+	GloballyDisabled bool
+}
+
+// live returns the values this decision uses: the accessor's when wired, else the static fields.
+func (e *ExternalDeps) live() ExternalLive {
+	if e.Live != nil {
+		return e.Live()
+	}
+	return ExternalLive{Budget: e.Budget, Breaker: e.Breaker, GloballyDisabled: e.GloballyDisabled}
 }
 
 // externalStageOutcome is runExternal's result. Escalated=false => the residue verdict stands
@@ -83,7 +103,11 @@ func (o *Orchestrator) runExternal(ctx context.Context, addr string, cheap polic
 	pe := def.External
 	ext := o.external
 	// Layer OFF entirely, or the global kill-switch pulled (§ global-fallback-kill): no egress, ever.
-	if ext == nil || ext.Vendor == nil || ext.GloballyDisabled {
+	if ext == nil || ext.Vendor == nil {
+		return externalStageOutcome{}
+	}
+	live := ext.live() // one consistent read of the kill switch, the budget and the breaker for this decision (ADR-0026)
+	if live.GloballyDisabled {
 		return externalStageOutcome{}
 	}
 
@@ -98,7 +122,7 @@ func (o *Orchestrator) runExternal(ctx context.Context, addr string, cheap polic
 	if ferr != nil {
 		return externalStageOutcome{}
 	}
-	dec := external.Decide(ext.Budget, ext.Breaker, facts, now)
+	dec := external.Decide(live.Budget, live.Breaker, facts, now)
 	if !dec.Allow {
 		// keep_residue on budget-exhausted / breaker-open (§3.2 on_budget_exhausted). No vendor call,
 		// no charge, no record — the residue settles exactly as P5 left it.
@@ -202,8 +226,8 @@ func (o *Orchestrator) externalSpendFacts(ctx context.Context, vendor, jobID str
 // default when the cooldown is unset. (A short window makes the error-rate responsive without a
 // separate dial — the cooldown already expresses "how long a bad vendor stays out".)
 func (o *Orchestrator) externalErrWindow() time.Duration {
-	if o.external != nil && o.external.Breaker.Cooldown > 0 {
-		return o.external.Breaker.Cooldown
+	if o.external != nil && o.external.live().Breaker.Cooldown > 0 {
+		return o.external.live().Breaker.Cooldown
 	}
 	return 15 * time.Minute
 }

@@ -48,6 +48,27 @@ type SMTPDeps struct {
 	// so tests don't actually sleep); nil => time.Sleep.
 	Limiter RateLimiter
 	Sleep   func(time.Duration)
+
+	// Tunables, when set, is read ONCE per check (one check sees one consistent set) instead of the four static fields above: MaxAuditAge, WarmupCap, CanaryCap and CanarySampleN.
+	// Production passes the live accessor of the operator API's reloadable dials (ADR-0026), so a change takes effect at the next check without a restart. nil means the static
+	// fields ARE the values, which is every SMTPDeps a test builds by hand.
+	Tunables func() SMTPTunables
+}
+
+// SMTPTunables are the four SMTP-stage dials that can change while the process runs.
+type SMTPTunables struct {
+	MaxAuditAge   time.Duration // §4.5 staleness window; <=0 disables the freshness conjunct
+	WarmupCap     int           // §5.2 per-node/per-day cap; <=0 => not enforced
+	CanaryCap     int           // §5.4 the LOW cap a recovering node is metered by
+	CanarySampleN int           // §5.4 canary domain-sample rate
+}
+
+// tunables returns the values this check uses: the live ones when an accessor is wired, else the static fields.
+func (d *SMTPDeps) tunables() SMTPTunables {
+	if d.Tunables != nil {
+		return d.Tunables()
+	}
+	return SMTPTunables{MaxAuditAge: d.MaxAuditAge, WarmupCap: d.WarmupCap, CanaryCap: d.CanaryCap, CanarySampleN: d.CanarySampleN}
 }
 
 // RateLimiter is the narrow §4 admission capability runSMTP needs (satisfied by *ratelimit.Limiter;
@@ -105,13 +126,14 @@ func (o *Orchestrator) runSMTP(ctx context.Context, normalized, domain, requestI
 	// fresh ∧ (GAP-24) egress-IP-matched are candidates; the Strategy picks one. No eligible node →
 	// degrade to cheap with a frozen §8 skip token (audit_red vs no_eligible_node); this is a
 	// CAPACITY-GAP fallback → PROVISIONAL/non-cacheable (PB1). Never invalid (OQ-P3-6).
+	tun := o.smtp.tunables() // one consistent set for this whole check (ADR-0026: reloadable without a restart)
 	rr := o.smtp.Registry.SMTPRoute(ctx,
 		router.Plan{Domain: domain, Provider: mxProviderOf(cheap.Signals)},
 		o.smtp.Health,
 		// AllowRecovering lets a `recovering` node serve the METERED canary (§5.4/GAP-30): a
 		// deterministic ≈1/CanarySampleN slice of domains reaches it even in a healthy pool (so it
 		// accrues real samples), reserved against the LOW canary cap below.
-		router.SMTPFilterConfig{MaxAuditAge: o.smtp.MaxAuditAge, Now: o.now, AllowRecovering: true, CanarySampleN: o.smtp.CanarySampleN},
+		router.SMTPFilterConfig{MaxAuditAge: tun.MaxAuditAge, Now: o.now, AllowRecovering: true, CanarySampleN: tun.CanarySampleN},
 	)
 	if rr.Err != nil {
 		return smtpStageOutcome{SkipReason: rr.SkipToken, Provisional: true}
@@ -124,7 +146,7 @@ func (o *Orchestrator) runSMTP(ctx context.Context, normalized, domain, requestI
 	// A CANARY (recovering) node is metered by the LOW canary cap (§5.4) — a recovered IP re-warms
 	// gently; this is what keeps the canary a "trickle, well under warmup start". Cap<=0 means warmup
 	// is not enforced (a mature node) — but a canary ALWAYS uses its cap (its whole point is metering).
-	if ok, skip := o.reserveWarmup(ctx, n, rr.IsCanary); !ok {
+	if ok, skip := o.reserveWarmup(ctx, n, rr.IsCanary, tun, rr.WarmupCapOverride); !ok {
 		// A CANARY node at its low cap must NOT drag its sampled domain down to cheap when a healthy
 		// ACTIVE peer could serve it (the residual starvation the P4→P5 review caught). Re-route once
 		// FORCING active (recovering excluded); only degrade if active also can't serve. A non-canary
@@ -133,13 +155,13 @@ func (o *Orchestrator) runSMTP(ctx context.Context, normalized, domain, requestI
 			rr2 := o.smtp.Registry.SMTPRoute(ctx,
 				router.Plan{Domain: domain, Provider: mxProviderOf(cheap.Signals)},
 				o.smtp.Health,
-				router.SMTPFilterConfig{MaxAuditAge: o.smtp.MaxAuditAge, Now: o.now, AllowRecovering: true, ForceActiveOnly: true},
+				router.SMTPFilterConfig{MaxAuditAge: tun.MaxAuditAge, Now: o.now, AllowRecovering: true, ForceActiveOnly: true},
 			)
 			if rr2.Err != nil {
 				return smtpStageOutcome{SkipReason: rr2.SkipToken, Provisional: true}
 			}
 			n = rr2.Node
-			if ok2, skip2 := o.reserveWarmup(ctx, n, false /* now a normal active route */); !ok2 {
+			if ok2, skip2 := o.reserveWarmup(ctx, n, false /* now a normal active route */, tun, rr2.WarmupCapOverride); !ok2 {
 				return smtpStageOutcome{SkipReason: skip2, Provisional: true}
 			}
 		} else {
@@ -245,10 +267,19 @@ func (o *Orchestrator) warmupWindow() time.Time {
 // returns ok=true when the slot was granted (or no cap is enforced), else ok=false with the frozen
 // §8 skip token the caller degrades on. A store error fails CLOSED (no over-cap send — reputation
 // hazard). Extracted so the canary-cap-denial re-route (force-active fallback) can reuse it.
-func (o *Orchestrator) reserveWarmup(ctx context.Context, n router.Node, isCanary bool) (ok bool, skip string) {
-	cap := o.smtp.WarmupCap
-	if isCanary && o.smtp.CanaryCap > 0 {
-		cap = o.smtp.CanaryCap
+//
+// tun is the check's one set of tunables (live values when the operator API's accessor is wired, ADR-0026). capOverride is the per-node cap an operator set on THIS node (0 = none):
+// it replaces the global cap for an active node, even when the global dial says "not enforced", and can only LOWER the low cap of a canary (a recovering node is never given more
+// than its canary allowance by an override).
+func (o *Orchestrator) reserveWarmup(ctx context.Context, n router.Node, isCanary bool, tun SMTPTunables, capOverride int) (ok bool, skip string) {
+	cap := tun.WarmupCap
+	if isCanary && tun.CanaryCap > 0 {
+		cap = tun.CanaryCap
+	}
+	if capOverride > 0 {
+		if !isCanary || cap <= 0 || capOverride < cap {
+			cap = capOverride
+		}
 	}
 	if cap <= 0 {
 		return true, "" // warmup not enforced (a mature node); a canary always has CanaryCap>0 wired

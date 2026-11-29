@@ -213,6 +213,13 @@ deadline. **Every** stop that interrupts a batch leaves the rest of it leased, a
   LOG holds nothing for a cancelled item.
 - **A cancel never needs the drainer to run** and is not stopped by kill-switch Rung 4 (it only withdraws queued work). Under Rung 4 the in-flight items are none, so the job completes
   at once.
+- **A big cancel takes several calls, by design (ADR-0025).** The call commits `jobs.cancelled_at` first (from then on nothing of the job can be claimed) and then moves the unclaimed
+  rows in chunks of 5,000 until its time budget (`TM_CANCEL_SWEEP_BUDGET_MS`, default 8000 ms) is used; it answers `200` with `remaining`, the rows still to sweep, and the
+  platform's repeat of the call (and the module's own maintenance loop, every 2 s while there is work and every 30 s otherwise) sweeps the rest. So a cancelled job that still shows
+  `ready` rows is **not stuck**: `SELECT count(*) FROM verify.work_items WHERE job_id = '<id>' AND status IN ('ready','waiting_retry')` should fall at every repeat; watch the log line
+  `cancel-sweep: moved N unclaimed row(s)`. A pass that fails logs `cancel-sweep: maintenance pass FAILED` and retries in 30 s. If the count does not fall and the calls and the loop
+  report no error, look at lock contention on those rows (a long transaction holding them: the sweep skips locked rows). Raising the budget towards the caller's own timeout (the
+  platform's is 15000 ms) only makes one call do more; lower it if a cancel's answer ever arrives after the platform has given up.
 - **After a stop or a crash.** The batch the dead process held stays `in_flight` under its dead lease (§5.2). A cancel does not touch leased items, so the job is **not
   complete** until the reclaim sweep sees those leases expire (one lease TTL), and then the sweep ends them `cancelled` (never `ready`). A cancelled job that "will not complete"
   more than one TTL after a restart has a lease that is not expiring: look at `locked_at` of its `in_flight` items.
@@ -448,3 +455,44 @@ Run `status` first on any database you have not looked at. **Stop the control pl
 | `1` | `migration NNNN_x.sql failed and was rolled back` | that file's SQL failed; its transaction rolled back and nothing after it ran, everything before it stays recorded. Fix the cause in a new forward migration if the file is wrong, or fix the environment, and run `up` again: it repeats the same file |
 
 A database a `psql` loop (or the Supabase SQL editor) migrated has an empty or missing tracker: the first `up` adopts it. After that, apply migrations **only** with the runner: a file applied by hand is not recorded and the next `up` would apply it again.
+
+---
+
+## 10. The operator API — drain, quarantine, re-audit, change a dial without a restart
+
+Contract: [`operator-api.md`](operator-api.md); decision: [ADR-0026](adr/ADR-0026-operator-api.md). The platform's admin console is its normal client; everything here can also be done with `curl` and the operator key.
+
+### 10.1 Turning it on, and off
+
+The subtree exists only when `TM_OPERATOR_KEY_HASHES` lists at least one key **and** the database is open. Make a key with `openssl rand -hex 32`, keep it in the platform's secret store
+(a credential of its own, never a caller key), and list its hash: `printf %s "$KEY" | sha256sum`. Restart. The boot log says
+`operator: API enabled under /v1/admin/ (1 key(s), 13 route(s))`, or why it is disabled (`not set`, `does not parse`). With no key every `/v1/admin/` path is the ordinary 404: that is
+the off state, there is no other.
+
+**Rotating the key:** list the new hash beside the old (`TM_OPERATOR_KEY_HASHES=<old>,<new>`), restart, move the platform to the new key, read
+`GET /v1/admin/audit` (each row's `operator_key_id` is the first 8 hex of the hash that called: when no row carries the old id any more it is unused), then list only the new hash and restart.
+A hash that is not 64 hex characters, or that is the front-door token's, stops the process at start by design.
+
+### 10.2 The node actions
+
+| Want | Do | What it means |
+|---|---|---|
+| Take a node out of rotation for maintenance | `POST /v1/admin/nodes/{id}/drain` | no NEW check goes to it; a check already running finishes; it keeps being audited; it survives a restart. `undrain` puts it back at the next decision |
+| Stop a node you distrust without waiting for its audit | `POST …/quarantine` (a reason is required) | a hold beside the lifecycle: the health watcher keeps judging the node (its `status` still moves) but the node is not routed while the hold stands. `unquarantine` lifts only the hold, never module 1's own quarantine |
+| Judge a node now, not one cadence from now | `POST …/reaudit` | wakes the health watcher, which audits the whole pool at once; `503 unavailable` if no watcher runs (SMTP off, or no node configured) |
+| Ramp a fresh IP by hand | `PUT …/warmup-cap {"cap": N}`, later `{"cap": null}` | a per-node cap on SMTP checks per UTC day, `1..TM_WARMUP_CAP_CEILING` (5000); `null` returns the node to the global `warmup_daily_cap` |
+
+`GET /v1/admin/nodes` shows each node's `state`, drain and quarantine (with the source: `operator` or `health`), its last audit (`failed` is a closed list of words), `eligibility.blocked_by`
+(why it would not be chosen) and its warm-up window. Module 1 does not record why or when its own watcher quarantined a node: for a health quarantine read the last audit.
+
+### 10.3 The dials, and the panic switch
+
+`GET /v1/admin/config` lists **every** dial the control plane reads, whether it is reloadable and, if not, why. `PUT /v1/admin/config/{key}` sets an override that the running process uses at once (the answer is sent
+after the live snapshot is replaced); `POST …/clear` returns the environment's value; an override is stored (`verify.config_overrides`) and installed again after a restart. A restart-only dial answers `422 restart_required`.
+
+**Pausing and resuming module 1 (kill-switch rung 4) without a restart:** `PUT /v1/admin/config/frontdoor_mode {"value": "accept_and_defer"}`. From that moment the sync route answers paused, bulk submissions are still accepted and stored
+(and say `processing_paused`), the drainer leases nothing new, and the items it already leased finish and settle once. `{"value": "serving"}` (or `clear`) resumes: the stored work drains, each row once. `reject`
+refuses bulk submissions too. `/readyz`'s `config` line (`frontdoor=…`, which §3 greps) always shows the rung in force. The vendor rung (`fallback_mode`) can be set to `off` at any moment (no vendor call from the next decision) and
+back to `enabled` only on a process that started enabled.
+
+If an override and the environment disagree after a restart, the override wins until it is cleared; `GET /v1/admin/config/{key}` shows `source`, `env_value` and who set the override and why.

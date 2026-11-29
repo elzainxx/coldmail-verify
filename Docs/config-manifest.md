@@ -584,4 +584,26 @@ These are surfaced for owner attention — **flagged, not resolved.** None rewri
 
 ---
 
+## 10. PHASE 8 — the bounded cancel sweep (ADR-0025)
+
+> Added 2026-11-29. `POST /v1/jobs/{id}/cancel` commits `cancelled_at` first and then moves the job's unclaimed rows to `cancelled` in chunks of 5,000 (a constant of the store, not a dial), until none is left or this budget is used; the call then answers with what it did and `remaining`, and the rest is swept by the next repeat of the call and by a maintenance loop. The dial is read at start by `cmd/control-plane/main.go` (`pg.SetCancelSweep`, and the loop's pass budget in `startCancelSweepMaintenance`). The maintenance loop's two cadences (2 s after a pass that moved rows, 30 s after one that did not) are constants of `internal/store/cancel_maintenance.go`, not dials.
+
+| name | type | default | effect if wrong | blast radius | source |
+|---|---|---|---|---|---|
+| **TM_CANCEL_SWEEP_BUDGET_MS** | dial | 8000 (range 100..30000; anything else rejected at startup) | too high (at or above the caller's per-attempt timeout, the platform's is 15000) → a cancel of a very large job answers after the caller has stopped listening, and the caller sees a timeout although the chunks it finished are kept; too low → more repeats needed to sweep a large job (a call always sweeps at least one chunk, so it still makes progress); it never changes WHAT is cancelled, only how much of it one call does | cancel of a bulk job (answer time and number of repeats); also the budget of one maintenance pass | ADR-0025 |
+
+---
+
+## 11. PHASE 8 — the operator API (ADR-0026)
+
+> Added 2026-11-29. The operator API ([`operator-api.md`](operator-api.md)) is mounted only when `TM_OPERATOR_KEY_HASHES` lists at least one key and the database is open; with neither, every `/v1/admin/` path is the ordinary 404. The two dials below sit beside it: one is read live per request (the API's own rate), one is the guard rail the API itself cannot move. **The whole table of dials the control plane reads, with which of them an operator can change without a restart and why the rest cannot, is in [`operator-api.md`](operator-api.md) §6 and is checked against the code on every `go test`.**
+
+| name | type | default | effect if wrong | blast radius | source |
+|---|---|---|---|---|---|
+| **TM_OPERATOR_KEY_HASHES** | secret | unset (the operator API does not exist) | comma-separated lower- or upper-case hex SHA-256 of the operator keys (at most four; two = a rotation). A malformed entry or a key equal to `TM_FRONTDOOR_TOKEN` stops the process at start (the message names a position, never the text). Hashes, not keys: the module never holds a key. A hash listed by mistake lets whoever holds that key drain nodes and change dials | every node action and every reloadable dial | ADR-0026 |
+| **TM_OPERATOR_RATE_PER_MINUTE** | dial | 120 (1..6000) | too low → the platform's console is answered 429 while it works; too high → no protection against a runaway client. Reloadable (read per request) | the operator API only | ADR-0026 |
+| **TM_WARMUP_CAP_CEILING** | dial | 5000 (1..1000000) | the hard limit on a warm-up cap an operator sets for one node (and on `warmup_daily_cap` set through the API; the environment may still say anything). Too high → an operator can lift a fresh IP to a volume that burns it; too low → a mature node cannot be given its volume through the API. Restart-only on purpose: the API cannot move the limit it is held to | single box / reputation | ADR-0026 |
+
+---
+
 *End of config manifest. Companion analysis of what these knobs imply for safety and rollout is in the four companion docs.*

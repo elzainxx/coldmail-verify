@@ -148,6 +148,8 @@ type SMTPRouteResult struct {
 	SkipToken string                      // frozen §8 signals.smtp_skipped_reason ("" when a node was picked)
 	PerNode   map[string]audit.SkipReason // node_id -> finer internal reason (diagnosis)
 	IsCanary  bool                        // the picked node is `recovering` → the caller meters it via the LOW canary cap (§5.4)
+	// WarmupCapOverride is the per-node warm-up cap an operator set on the picked node through the operator API (ADR-0026); 0 = none, the caller uses the global dial.
+	WarmupCapOverride int
 }
 
 // SMTPRoute applies the §4.4 eligibility filter then the Strategy. For each ENABLED node it reads
@@ -174,6 +176,7 @@ func (r *Registry) SMTPRoute(ctx context.Context, plan Plan, health HealthSource
 	active := make([]Node, 0, len(r.nodes))
 	recovering := make([]Node, 0, len(r.nodes))
 	recoveringStatus := map[string]bool{}
+	capOverride := map[string]int{} // node_id -> the operator's per-node warm-up cap (0 = none)
 
 	for _, n := range r.nodes {
 		if !n.Enabled {
@@ -192,6 +195,14 @@ func (r *Registry) SMTPRoute(ctx context.Context, plan Plan, health HealthSource
 			perNode[n.ID] = audit.SkipNeverAudited
 			continue
 		}
+		// The operator's two switches (ADR-0026), read with the health row on every routing decision, so a drain or a quarantine takes effect at the next check: a DRAINED
+		// node (verify.nodes.enabled = false) is the existing operator on/off switch, and an operator quarantine hold is independent of the lifecycle status the health watcher
+		// writes. Both are capacity gaps, never a health failure (SkipNotActive folds into no_eligible_node), and neither disturbs a check already running on the node.
+		if h.Drained || h.OperatorQuarantined {
+			perNode[n.ID] = audit.SkipNotActive
+			continue
+		}
+		capOverride[n.ID] = h.WarmupCapOverride
 		reason := audit.Eligibility(audit.EligibilityInput{
 			Status:           audit.Lifecycle(h.Status),
 			AuditStatus:      audit.Status(h.AuditStatus),
@@ -231,7 +242,7 @@ func (r *Registry) SMTPRoute(ctx context.Context, plan Plan, health HealthSource
 		if canaryEligible && canarySampled(plan.Domain, fc.CanarySampleN) {
 			if picked, err := r.strategy.Pick(ctx, plan, recovering); err == nil {
 				// A recovering node took this sampled check — meter it via the LOW canary cap downstream.
-				return SMTPRouteResult{Node: picked, PerNode: perNode, IsCanary: recoveringStatus[picked.ID]}
+				return SMTPRouteResult{Node: picked, PerNode: perNode, IsCanary: recoveringStatus[picked.ID], WarmupCapOverride: capOverride[picked.ID]}
 			}
 			// The canary can't take it right now (e.g. rate-capped) → fall through to active (no starve).
 		}
@@ -239,7 +250,7 @@ func (r *Registry) SMTPRoute(ctx context.Context, plan Plan, health HealthSource
 		if err != nil {
 			return SMTPRouteResult{Err: err, SkipToken: skipTokenForErr(err, perNode), PerNode: perNode}
 		}
-		return SMTPRouteResult{Node: picked, PerNode: perNode}
+		return SMTPRouteResult{Node: picked, PerNode: perNode, WarmupCapOverride: capOverride[picked.ID]}
 	}
 	if canaryEligible {
 		picked, err := r.strategy.Pick(ctx, plan, recovering)
@@ -248,7 +259,7 @@ func (r *Registry) SMTPRoute(ctx context.Context, plan Plan, health HealthSource
 		}
 		// The picked node is the metered canary — the caller reserves against the LOW canary cap so
 		// the recovering node gets only a trickle (§5.4), not the full ramp.
-		return SMTPRouteResult{Node: picked, PerNode: perNode, IsCanary: recoveringStatus[picked.ID]}
+		return SMTPRouteResult{Node: picked, PerNode: perNode, IsCanary: recoveringStatus[picked.ID], WarmupCapOverride: capOverride[picked.ID]}
 	}
 	return SMTPRouteResult{Err: ErrNoEligibleNode, SkipToken: skipTokenFor(perNode), PerNode: perNode}
 }

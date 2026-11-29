@@ -598,6 +598,87 @@ func TestRuntimeAsVerifyApp(t *testing.T) {
 		}
 	})
 
+	// ADR-0025: the BOUNDED cancel sweep and the maintenance sweep, as the runtime login. The chunk statement (UPDATE ... WHERE id IN (SELECT ... FOR UPDATE OF w
+	// SKIP LOCKED LIMIT n)), the unswept count the snapshot reads and the maintenance query need only privileges verify_app already holds (SELECT, UPDATE on
+	// verify.work_items and verify.jobs, 0009); this proves it with the real login rather than by reading the grants, and reads every effect back through the
+	// superuser connection. One chunk of 4 rows per call, so the leftovers are exact.
+	t.Run("cancel_sweep_bounded", func(t *testing.T) {
+		const owner = "0b0f4f2a-6d3c-4c53-9f3b-1b6a2c9d7e55"
+		const n = 10
+		tag := now.Format("150405.000000000")
+		jobID := mustV7(t, now)
+		var items []WorkItemRow
+		var rows []JobRowEntry
+		for i := 0; i < n; i++ {
+			id := mustV7(t, now)
+			items = append(items, WorkItemRow{ID: id, IdempotencyKey: []byte(fmt.Sprintf("rt-sweep-%s-%d", tag, i)), JobID: jobID, Domain: "sweep.test",
+				EmailHash: []byte(fmt.Sprintf("hs-%s-%d", tag, i)), PolicyKey: "cold-email", PolicyVersion: 1, ConfigFingerprint: "cfg_sha256:rt",
+				Status: "ready", NotBefore: now.Add(-time.Minute), AddrCiphertext: []byte(fmt.Sprintf("ct-%s-%d", tag, i))})
+			rows = append(rows, JobRowEntry{Ordinal: i, WorkItemID: id})
+		}
+		if err := pg.RecordJob(ctx, JobRow{ID: jobID, PolicyKey: "cold-email", PolicyVersion: 1, Status: "running", TotalCount: n, OwnerUserID: owner}, rows, nil); err != nil {
+			t.Fatalf("RecordJob: %v", err)
+		}
+		for _, it := range items {
+			if _, _, err := pg.EnqueueWorkItem(ctx, it); err != nil {
+				t.Fatalf("EnqueueWorkItem: %v", err)
+			}
+		}
+		pg.SetCancelSweep(0, 4) // no time budget: exactly one chunk of 4 rows per call
+		t.Cleanup(func() { pg.SetCancelSweep(DefaultCancelSweepBudget, DefaultCancelSweepChunk) })
+		cancelled := func() int {
+			return suOne[int](t, su, `SELECT count(*)::int FROM verify.work_items WHERE job_id=$1 AND status='cancelled' AND addr_ciphertext IS NULL AND locked_by IS NULL`, jobID)
+		}
+		unswept := func() int {
+			snap, known, err := pg.JobStatusSnapshot(ctx, jobID, owner)
+			if err != nil || !known {
+				t.Fatalf("JobStatusSnapshot as verify_app: %v known=%v", err, known)
+			}
+			return snap.Unswept
+		}
+		if u := unswept(); u != 0 {
+			t.Fatalf("a job never cancelled reports %d unswept row(s), want 0", u)
+		}
+
+		// A first call moves one chunk and says the rest is waiting; nothing of the job can be claimed meanwhile; a repeat moves the next chunk.
+		if out, known, err := pg.CancelJob(ctx, jobID, owner); err != nil || !known || out != "cancelled" {
+			t.Fatalf("CancelJob = (%q, %v, %v), want cancelled", out, known, err)
+		}
+		if c, u := cancelled(), unswept(); c != 4 || u != 6 {
+			t.Fatalf("after the first bounded call: %d cancelled, %d unswept, want 4 and 6", c, u)
+		}
+		got, err := pg.DequeueReady(ctx, "worker-sweep", 100, now.Add(time.Hour))
+		if err != nil {
+			t.Fatalf("DequeueReady: %v", err)
+		}
+		for _, w := range got {
+			if w.JobID == jobID {
+				t.Errorf("the claim leased item %s of a cancelled job that still held unswept rows", w.ID)
+			}
+		}
+		if out, _, err := pg.CancelJob(ctx, jobID, owner); err != nil || out != "already_cancelled" {
+			t.Fatalf("the repeat = (%q, %v), want already_cancelled", out, err)
+		}
+		if c, u := cancelled(), unswept(); c != 8 || u != 2 {
+			t.Fatalf("after the repeat: %d cancelled, %d unswept, want 8 and 2", c, u)
+		}
+
+		// The maintenance sweep finishes it without anyone repeating the call, as verify_app. CONTROL: a second pass has nothing to do.
+		if swept, err := pg.SweepCancelledJobs(ctx, time.Minute); err != nil || swept != 2 {
+			t.Fatalf("SweepCancelledJobs = %d, %v, want the 2 unswept rows", swept, err)
+		}
+		if c, u := cancelled(), unswept(); c != n || u != 0 {
+			t.Fatalf("after the maintenance sweep: %d cancelled, %d unswept, want %d and 0", c, u, n)
+		}
+		if swept, err := pg.SweepCancelledJobs(ctx, time.Minute); err != nil || swept != 0 {
+			t.Errorf("a second maintenance pass moved %d row(s) (err %v), want 0", swept, err)
+		}
+		snap, _, _ := pg.JobStatusSnapshot(ctx, jobID, owner)
+		if !snap.Complete || snap.Totals.Cancelled != n || snap.Totals.Pending != 0 {
+			t.Errorf("snapshot after the sweeps = %+v, want complete with %d cancelled", snap, n)
+		}
+	})
+
 	t.Run("LookupCaller", func(t *testing.T) {
 		// verify_app only has SELECT on api_callers: the key is issued through the superuser connection.
 		key := []byte("rt-key-" + now.Format("150405.000000000"))

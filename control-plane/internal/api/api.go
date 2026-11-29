@@ -140,12 +140,18 @@ type Server struct {
 	queueDeclared bool
 	queueReady    bool
 	queueReason   string // why the queue is not ready; only read when queueDeclared && !queueReady
+
+	// live is the ONE accessor of the dials that can change while the process runs (ADR-0026). Every read of the configuration goes through config(); nothing in this package
+	// keeps a copy of a dial. nil only on a Server not built by New, which falls back to cfg.
+	live *config.Live
+	// operator holds the operator API's routes (Docs/operator-api.md) when it is enabled; nil means the subtree does not exist and every /v1/admin/ path is the ordinary 404.
+	operator []OperatorRoute
 }
 
 // New wires the server. A nil hasher/verifier is allowed for a build smoke (no pepper / no
 // DB); /readyz reports "not ready" and /v1/verify returns 503 rather than pretending.
 func New(cfg config.Config, sec *secrets.Secrets, hasher *hash.Hasher) *Server {
-	return &Server{cfg: cfg, secrets: sec, hasher: hasher, now: time.Now, getenv: os.Getenv}
+	return &Server{cfg: cfg, live: config.NewLive(cfg), secrets: sec, hasher: hasher, now: time.Now, getenv: os.Getenv}
 }
 
 // WithEnv replaces the environment lookup GET /v1/describe uses to see whether the vendor key variable is set (default os.Getenv). A nil lookup is an empty
@@ -329,7 +335,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Which verbs each path serves, from the route table itself.
 	byPath := map[string][]string{}
-	for _, rt := range s.Routes() {
+	for _, rt := range s.servedRoutes() {
 		mux.HandleFunc(rt.Pattern, rt.handler)
 		byPath[rt.Path()] = append(byPath[rt.Path()], rt.Method())
 	}
@@ -351,6 +357,9 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 			// Allow is set BEFORE writeErr, since writeErr writes the status line.
 			w.Header().Set("Allow", allowHdr)
+			if strings.HasPrefix(r.URL.Path, operatorPrefix) {
+				w.Header().Set("Cache-Control", "no-store") // every answer of the operator subtree, the wrong-verb one included (Docs/operator-api.md)
+			}
 			writeErr(w, codeMethodNotAllowed,
 				"wrong verb "+r.Method+" on "+r.URL.Path+" (served: "+allowHdr+")")
 		})
@@ -396,7 +405,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	//
 	// Before fix-plan item 4 this compared only against FrontDoorReject, so accept_and_defer served
 	// verdicts at full capability (D2).
-	if s.cfg.KillSwitch.VerdictProductionPaused() {
+	if s.config().KillSwitch.VerdictProductionPaused() {
 		writeErr(w, codePaused, "kill-switch Rung 4 pulled (TM_FRONTDOOR_MODE)")
 		return
 	}
@@ -470,6 +479,10 @@ const maxBulkAddresses = 100_000
 // bulkAddressCap returns the effective per-submission cap: the configured dial when Set, else the
 // built-in hard cap. Never unbounded (the dial being UNSET does not mean "no limit").
 func (s *Server) bulkAddressCap() int {
+	// The dial is live (ADR-0026: queue_bulk_max_addresses): read per request through the accessor; the value WithBulk was given at start is what applies when the dial is unset.
+	if d := s.config().Dials.QueueBulkMaxAddresses; d.Set && d.Value > 0 {
+		return d.Value
+	}
 	if s.bulkMaxAddrs > 0 {
 		return s.bulkMaxAddrs
 	}
@@ -494,7 +507,7 @@ func (s *Server) handleBulkSubmit(w http.ResponseWriter, r *http.Request) {
 	// that the drainer will not pick it up until the rung is released. The 202 below carries
 	// "processing_paused": true so the caller is TOLD, rather than watching a job sit at zero settled
 	// with no explanation.
-	if s.cfg.KillSwitch.FrontDoorRejecting() {
+	if s.config().KillSwitch.FrontDoorRejecting() {
 		writeErr(w, codePaused, "kill-switch Rung 4 pulled (TM_FRONTDOOR_MODE)")
 		return
 	}
@@ -618,7 +631,7 @@ func (s *Server) handleBulkSubmit(w http.ResponseWriter, r *http.Request) {
 		},
 		"malformed_rows":           malformedRows,
 		"malformed_rows_truncated": res.MalformedRowsTruncated,
-		"processing_paused":        s.cfg.KillSwitch.VerdictProductionPaused(),
+		"processing_paused":        s.config().KillSwitch.VerdictProductionPaused(),
 	})
 }
 
@@ -708,7 +721,7 @@ func (s *Server) jobStatusBody(jobID string, snap store.JobSnapshot) (map[string
 		"totals": totalsJSON(totals),
 		// Same live derivation as the submit envelope: never stored, so releasing the rung
 		// immediately stops every job from claiming to be paused.
-		"processing_paused": s.cfg.KillSwitch.VerdictProductionPaused(),
+		"processing_paused": s.config().KillSwitch.VerdictProductionPaused(),
 		// ADDITIVE (0020, ADR-0023): true once the caller cancelled the job (jobs.cancelled_at). A boolean and not a job `status` word, for the reason
 		// processing_paused is one: the job statuses are a closed persisted set, and "cancel requested" is a statement about what happened to the job.
 		// Rows already in flight may still be finishing while it is true; `complete` says when everything is final.
@@ -723,7 +736,10 @@ func (s *Server) jobStatusBody(jobID string, snap store.JobSnapshot) (map[string
 // WHAT IT DOES: every row of the job whose check has not been claimed (not leased to the drainer, not being probed) becomes a `cancelled` row: terminal,
 // free, no verdict. Rows already leased or in flight finish and settle normally. The job is `complete` when every row is final, cancelled included, and
 // `totals.submitted = totals.settled + totals.cancelled` then. The answer is the job's status (the same body as GET /v1/jobs/{id}, from one consistent read
-// taken after the cancel) plus `cancel_outcome` (vocab.CancelOutcomes): cancelled | already_cancelled | already_complete.
+// taken after the cancel) plus `cancel_outcome` (vocab.CancelOutcomes): cancelled | already_cancelled | already_complete, and `remaining` (ADR-0025): the rows
+// of the job the sweep has not reached yet. The sweep is BOUNDED per call (the store takes the rows in chunks until a time budget is used), so a job of 100,000
+// rows may answer `cancelled` with `remaining` > 0: the rows are already unclaimable, the platform's repeat of the call (and the store's maintenance loop) sweeps
+// the rest, and the call itself always answers well inside the caller's timeout.
 //
 // It is NOT stopped by kill-switch Rung 4: cancelling takes no work and produces no verdict; it only withdraws queued work, which is what an operator who
 // paused the drainer would want a caller to be able to do.
@@ -767,6 +783,11 @@ func (s *Server) handleJobCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body["cancel_outcome"] = string(outcome)
+	// ADDITIVE (ADR-0025): how many of the job's rows are still waiting to be swept. The sweep is bounded per call, so a very large job can still hold
+	// unclaimed rows when this answer goes out; they cannot be claimed (the job is cancelled), they are swept by the next repeat of this call and by the
+	// store's maintenance loop, and the job is `complete` once they and the rows in flight are final. 0 when the sweep is done (and always 0 for
+	// already_complete). Read in the same snapshot as everything else in the body.
+	body["remaining"] = snap.Unswept
 	writeJSON(w, http.StatusOK, body)
 }
 
@@ -961,7 +982,7 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		"at":     s.now().UTC().Format(time.RFC3339),
 		// Pre-existing fields, retained verbatim — see the additive-only note above.
 		"ready":       ready,
-		"config":      s.cfg.Summary(),
+		"config":      s.config().Summary(),
 		"pepper":      boolPresent(pepperOK),
 		"supabaseKey": boolPresent(s.secrets != nil && s.secrets.HasSupabaseKey()),
 	}
@@ -1036,7 +1057,7 @@ func (s *Server) authenticate(r *http.Request, requirePerCaller bool) (callerID,
 	// never on the per-caller-required (bulk) surface.
 	if !requirePerCaller && s.callerAuth == nil {
 		if _, configured := s.frontDoorToken(); !configured {
-			return "", "", s.cfg.Env == "development"
+			return "", "", s.config().Env == "development"
 		}
 	}
 	return "", "", false

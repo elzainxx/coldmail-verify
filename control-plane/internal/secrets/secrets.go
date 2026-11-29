@@ -23,6 +23,7 @@
 package secrets
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -48,6 +49,10 @@ type Secrets struct {
 	// tries current-then-previous while items re-seal or drain (bounded by max_retry_age).
 	queueAddrKey     []byte // AES-256 (32 bytes); P5 queue subsystem refuses to start without it
 	queueAddrKeyPrev []byte // optional previous key during rotation overlap (may be empty)
+
+	// operatorKeyHashes is the raw TM_OPERATOR_KEY_HASHES value (ADR-0026): the SHA-256 hashes, as hex, of the operator API's keys. Hashes, not keys: the module never holds an
+	// operator key. internal/operator parses and judges it; this package only carries it (and it is redacted like everything here).
+	operatorKeyHashes string
 }
 
 // Source abstracts where secrets come from so tests inject fakes and prod reads env
@@ -77,6 +82,9 @@ const (
 	// key during a rotation overlap (optional). See the queue.AddrCipher custody note.
 	EnvQueueAddrKey     = "TM_QUEUE_ADDR_KEY"      // AES-256-GCM key for work_items.addr_ciphertext
 	EnvQueueAddrKeyPrev = "TM_QUEUE_ADDR_KEY_PREV" // previous key during rotation overlap (optional)
+
+	// ADR-0026: the hashes of the operator API keys, comma separated. Unset or empty = the operator API does not exist.
+	EnvOperatorKeyHashes = "TM_OPERATOR_KEY_HASHES"
 )
 
 // Load reads all secrets from the source. It is STRICT about the pepper (Door 3) and
@@ -115,6 +123,9 @@ func Load(src Source, requireCore bool) (*Secrets, error) {
 	}
 	if v, ok := src.Get(EnvQueueAddrKeyPrev); ok && v != "" {
 		s.queueAddrKeyPrev = decodeKey(v)
+	}
+	if v, ok := src.Get(EnvOperatorKeyHashes); ok {
+		s.operatorKeyHashes = strings.TrimSpace(v)
 	}
 	s.nodeTokens = parsePairs(src, EnvNodeTokens)
 	s.vendorKeys = parsePairs(src, EnvVendorKeys)
@@ -192,9 +203,9 @@ func (s *Secrets) FrontDoorToken() (string, bool) {
 
 // String deliberately redacts everything — a Secrets value must never leak into logs.
 func (s *Secrets) String() string {
-	return fmt.Sprintf("Secrets{pepper:%s supabase:%s frontdoor:%s queueAddr:%s queueAddrPrev:%s nodeTokens:%d vendorKeys:%d}",
+	return fmt.Sprintf("Secrets{pepper:%s supabase:%s frontdoor:%s queueAddr:%s queueAddrPrev:%s operatorKeys:%s nodeTokens:%d vendorKeys:%d}",
 		redact(len(s.pepper) > 0), redact(s.supabaseKey != ""), redact(s.frontDoorKey != ""),
-		redact(len(s.queueAddrKey) > 0), redact(len(s.queueAddrKeyPrev) > 0),
+		redact(len(s.queueAddrKey) > 0), redact(len(s.queueAddrKeyPrev) > 0), redact(s.operatorKeyHashes != ""),
 		len(s.nodeTokens), len(s.vendorKeys))
 }
 
@@ -203,4 +214,20 @@ func redact(present bool) string {
 		return "<set>"
 	}
 	return "<unset>"
+}
+
+// OperatorKeyHashes returns the raw list of operator key hashes (TM_OPERATOR_KEY_HASHES) for internal/operator to parse, and whether any was set. A hash is not a key, but it is still
+// credential-adjacent: it is never logged, and String() only says whether one is set.
+func (s *Secrets) OperatorKeyHashes() (string, bool) {
+	return s.operatorKeyHashes, s.operatorKeyHashes != ""
+}
+
+// FrontDoorTokenSHA256Hex is the hex SHA-256 of the front-door token ("" when none is set), for the one check that must compare it with an operator key hash (the two credentials must
+// differ). It is a digest, not the token.
+func (s *Secrets) FrontDoorTokenSHA256Hex() string {
+	if s.frontDoorKey == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(s.frontDoorKey))
+	return hex.EncodeToString(sum[:])
 }

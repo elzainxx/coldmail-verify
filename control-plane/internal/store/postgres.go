@@ -28,6 +28,11 @@ import (
 // PG is the pgx-pool-backed Store.
 type PG struct {
 	pool *pgxpool.Pool
+
+	// The cancel sweep's two knobs (postgres_cancel.go, ADR-0025): how long one call may keep sweeping, and how many rows one statement takes. OpenPG sets the
+	// defaults; SetCancelSweep replaces them, and only at start-up (main) or before a test starts, never while the store is in use.
+	cancelBudget time.Duration
+	cancelChunk  int
 }
 
 // OpenPG connects a pool to the given DSN and pings it. The caller owns Close().
@@ -55,7 +60,7 @@ func OpenPG(ctx context.Context, dsn string) (*PG, error) {
 		pool.Close()
 		return nil, fmt.Errorf("store: ping: %w", scrubDSNError(err, dsn))
 	}
-	return &PG{pool: pool}, nil
+	return &PG{pool: pool, cancelBudget: DefaultCancelSweepBudget, cancelChunk: DefaultCancelSweepChunk}, nil
 }
 
 // scrubbedDSNError replaces a driver error whose text embeds the DSN. It keeps Unwrap so
@@ -493,15 +498,19 @@ func (p *PG) AppendNodeAudit(ctx context.Context, row NodeAuditRow) error {
 func (p *PG) GetNodeHealth(ctx context.Context, nodeID string) (NodeHealth, bool, error) {
 	const q = `
 SELECT n.status, COALESCE(n.audit_status,''), n.last_audit_at, COALESCE(n.port25_open,false),
-       COALESCE(host(a.current_host_ip),''), COALESCE(n.promoted_by_audit_id::text,'')
+       COALESCE(host(a.current_host_ip),''), COALESCE(n.promoted_by_audit_id::text,''),
+       NOT COALESCE(n.enabled, true), COALESCE(o.quarantine_hold, false), COALESCE(o.warmup_cap_override, 0), o.audit_requested_at
 FROM verify.nodes n
 LEFT JOIN LATERAL (
   SELECT current_host_ip FROM verify.node_audits WHERE node_id = n.id ORDER BY audited_at DESC LIMIT 1
 ) a ON true
+LEFT JOIN verify.node_operator_state o ON o.node_id = n.id
 WHERE n.id=$1`
 	var h NodeHealth
-	var lastAuditAt *time.Time
-	err := p.pool.QueryRow(ctx, q, nodeID).Scan(&h.Status, &h.AuditStatus, &lastAuditAt, &h.Port25Open, &h.LastAuditHostIP, &h.PromotedByAuditID)
+	var lastAuditAt, auditRequestedAt *time.Time
+	// The last four columns are what the operator API did (0021, ADR-0026): the drain switch (nodes.enabled), the quarantine hold, the per-node warm-up cap and the re-audit request.
+	err := p.pool.QueryRow(ctx, q, nodeID).Scan(&h.Status, &h.AuditStatus, &lastAuditAt, &h.Port25Open, &h.LastAuditHostIP, &h.PromotedByAuditID,
+		&h.Drained, &h.OperatorQuarantined, &h.WarmupCapOverride, &auditRequestedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return NodeHealth{}, false, nil // never mirrored/audited → router treats as not eligible
 	}
@@ -511,6 +520,9 @@ WHERE n.id=$1`
 	h.NodeID = nodeID
 	if lastAuditAt != nil {
 		h.LastAuditAt = *lastAuditAt
+	}
+	if auditRequestedAt != nil {
+		h.AuditRequestedAt = auditRequestedAt.UTC()
 	}
 	return h, true, nil
 }

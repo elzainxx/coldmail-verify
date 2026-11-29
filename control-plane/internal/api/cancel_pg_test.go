@@ -48,7 +48,8 @@ func pgCancelEnv(t *testing.T) cancelEnv {
 		t.Fatalf("cipher: %v", err)
 	}
 	enq := &queue.Enqueuer{Store: pg, Hasher: mustHasher(t), Cipher: cipher, ConfigFingerprint: "cfg-suite", Now: now}
-	return cancelEnv{st: pg, enq: enq, cipher: cipher, owner: "0b0f4f2a-6d3c-4c53-9f3b-1b6a2c9d7e33", now: now}
+	return cancelEnv{st: pg, enq: enq, cipher: cipher, owner: "0b0f4f2a-6d3c-4c53-9f3b-1b6a2c9d7e33", now: now,
+		bound: func(n int) { pg.SetCancelSweep(0, n) }} // no time budget: exactly one chunk of n rows per call
 }
 
 func TestPGCancel_StoreSuite(t *testing.T) { cancelStoreSuite(t, pgCancelEnv) }

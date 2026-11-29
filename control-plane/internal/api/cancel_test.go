@@ -54,7 +54,21 @@ func cancelAs(t *testing.T, srv *Server, bearer, jobID string) *httptest.Respons
 	return doAs(t, srv, http.MethodPost, bearer, "/v1/jobs/"+jobID+"/cancel")
 }
 
+// mustCancel is cancelRaw without the cancel route's own `remaining` key (ADR-0025): the answer is the job's status plus cancel_outcome, and most of the
+// assertions in this package compare it, key for key, with a status read. The key is checked to be present and a non-negative number before it is dropped;
+// the tests that care about its value use cancelRaw.
 func mustCancel(t *testing.T, srv *Server, bearer, jobID, wantOutcome string) map[string]any {
+	t.Helper()
+	body := cancelRaw(t, srv, bearer, jobID, wantOutcome)
+	if n, ok := body["remaining"].(float64); !ok || n < 0 {
+		t.Fatalf("the cancel answer has no non-negative `remaining`: %v", body["remaining"])
+	}
+	delete(body, "remaining")
+	return body
+}
+
+// cancelRaw is POST /v1/jobs/{id}/cancel as a 200 with the outcome asserted, and the WHOLE answer returned (`remaining` included).
+func cancelRaw(t *testing.T, srv *Server, bearer, jobID, wantOutcome string) map[string]any {
 	t.Helper()
 	rec := cancelAs(t, srv, bearer, jobID)
 	if rec.Code != http.StatusOK {
@@ -624,6 +638,10 @@ type cancelEnv struct {
 	cipher *queue.AddrCipher
 	owner  string
 	now    func() time.Time
+	// bound makes every later CancelJob call of the store sweep at most n unclaimed items and then answer (ADR-0025): the in-memory limit on MemStore, one chunk
+	// of n rows with no time budget on Postgres. It is how the suite builds the state a bounded sweep leaves behind (a cancelled job that still holds
+	// unclaimed rows) without depending on how fast a machine is.
+	bound func(n int)
 }
 
 func (e cancelEnv) submit(t *testing.T, n int) (jobID string) {
@@ -941,6 +959,108 @@ func cancelStoreSuite(t *testing.T, newEnv func(t *testing.T) cancelEnv) {
 			}
 		}
 	})
+
+	t.Run("a bounded sweep leaves rows for the next call and for the maintenance sweep, and nothing can claim them meanwhile (ADR-0025)", func(t *testing.T) {
+		e := newEnv(t)
+		sweeper, ok := e.st.(store.CancelSweeper)
+		if !ok {
+			t.Fatalf("%T is not a store.CancelSweeper", e.st)
+		}
+		snap := func(jobID string) store.JobSnapshot {
+			t.Helper()
+			s, known, err := e.st.JobStatusSnapshot(ctx, jobID, e.owner)
+			if err != nil || !known {
+				t.Fatalf("snapshot: %v known=%v", err, known)
+			}
+			return s
+		}
+
+		// 10 rows, two of them leased (in flight) when the cancel arrives, so 8 are unclaimed. Every cancel call sweeps at most 4.
+		e.bound(4)
+		jobID := e.submit(t, 10)
+		leased, err := e.st.DequeueReady(ctx, "w1", 2, e.now())
+		if err != nil || len(leased) != 2 {
+			t.Fatalf("lease: %v / %d", err, len(leased))
+		}
+		// A job nobody cancels, for the controls below.
+		ctl := e.submit(t, 5)
+
+		// (1) The first call cancels the job and moves 4 of the 8 unclaimed rows; the other 4 are reported, not hidden, and the job is not complete.
+		if got := e.cancel(t, jobID); got != "cancelled" {
+			t.Fatalf("outcome = %s, want cancelled", got)
+		}
+		s := snap(jobID)
+		if s.Job.CancelledAt.IsZero() || s.Unswept != 4 || s.Totals.Cancelled != 4 || s.Totals.Pending != 6 || s.Totals.Settled != 0 || s.Totals.Submitted != 10 || s.Complete {
+			t.Fatalf("after the first bounded call: %+v, want cancelled_at set, unswept 4, cancelled 4, pending 6 (4 unswept + 2 in flight), not complete", s)
+		}
+		// (2) The unswept rows cannot be claimed: the job is cancelled. (CONTROL: the job nobody cancelled hands out its rows.)
+		got, err := e.st.DequeueReady(ctx, "w2", 100, e.now().Add(time.Hour))
+		if err != nil {
+			t.Fatalf("claim: %v", err)
+		}
+		nCtl := 0
+		for _, it := range got {
+			switch it.JobID {
+			case jobID:
+				t.Errorf("the claim leased item %s of a cancelled job that still held unswept rows", it.ID)
+			case ctl:
+				nCtl++
+			}
+		}
+		if nCtl != 5 {
+			t.Errorf("control: the claim leased %d of the uncancelled job's 5 rows, want all 5 (so the empty result above is the cancel's doing)", nCtl)
+		}
+		// (3) The repeat takes 4 more and says it was already cancelled; the job still waits for its two in-flight rows, not for the sweep.
+		if got := e.cancel(t, jobID); got != "already_cancelled" {
+			t.Fatalf("the repeat answered %s, want already_cancelled", got)
+		}
+		if s := snap(jobID); s.Unswept != 0 || s.Totals.Cancelled != 8 || s.Totals.Pending != 2 || s.Complete {
+			t.Fatalf("after the repeat: %+v, want unswept 0, cancelled 8, pending 2 (in flight), not complete", s)
+		}
+		// (4) The rows in flight when the cancel arrived are left alone by every sweep and settle normally; then the job is complete.
+		for _, it := range leased {
+			if w := e.item(t, it.ID); w.Status != "in_flight" || len(w.AddrCiphertext) == 0 {
+				t.Errorf("a leased item must be left alone by a bounded sweep: %s with %d bytes of ciphertext", w.Status, len(w.AddrCiphertext))
+			}
+			if err := e.st.SettleWorkItem(ctx, it.ID, "w1", "settled", verdict(e), nil, attempt, nil); err != nil {
+				t.Fatalf("an in-flight item must settle after a bounded sweep: %v", err)
+			}
+		}
+		if s := snap(jobID); !s.Complete || s.Totals.Settled != 2 || s.Totals.Cancelled != 8 || s.Totals.Pending != 0 {
+			t.Fatalf("at the end: %+v, want complete with settled 2 and cancelled 8", s)
+		}
+
+		// (5) The maintenance sweep finishes a cancel nobody repeats: a second job, one bounded call, then NO repeat.
+		cut := e.submit(t, 10)
+		if got := e.cancel(t, cut); got != "cancelled" || snap(cut).Unswept != 6 {
+			t.Fatalf("second job: outcome %s unswept %d, want cancelled with 6 left", got, snap(cut).Unswept)
+		}
+		n, err := sweeper.SweepCancelledJobs(ctx, time.Minute)
+		if err != nil || n != 6 {
+			t.Fatalf("SweepCancelledJobs = %d, %v, want the 6 unswept rows", n, err)
+		}
+		if s := snap(cut); s.Unswept != 0 || s.Totals.Cancelled != 10 || !s.Complete {
+			t.Fatalf("after the maintenance sweep: %+v, want unswept 0, cancelled 10, complete", s)
+		}
+		// CONTROL: it touched nothing else. The job nobody cancelled still holds its rows (leased above by the claim, so: in flight, never cancelled), and a
+		// second pass has nothing to do.
+		if s := snap(ctl); !s.Job.CancelledAt.IsZero() || s.Totals.Cancelled != 0 || s.Unswept != 0 || s.Totals.Pending != 5 {
+			t.Errorf("control: the uncancelled job = %+v, want untouched (not cancelled, nothing cancelled, 5 pending)", s)
+		}
+		if n, err := sweeper.SweepCancelledJobs(ctx, time.Minute); err != nil || n != 0 {
+			t.Errorf("a second pass moved %d row(s) (err %v), want 0", n, err)
+		}
+
+		// (6) CONTROL for the bound itself: with no bound one call sweeps everything, so the leftovers above are the bound's doing.
+		e.bound(0)
+		whole := e.submit(t, 10)
+		if got := e.cancel(t, whole); got != "cancelled" {
+			t.Fatalf("unbounded cancel: %s", got)
+		}
+		if s := snap(whole); s.Unswept != 0 || s.Totals.Cancelled != 10 || !s.Complete {
+			t.Errorf("control: an unbounded cancel left %+v, want everything swept", s)
+		}
+	})
 }
 
 // memCancelEnv is the suite's in-memory environment.
@@ -953,7 +1073,7 @@ func memCancelEnv(t *testing.T) cancelEnv {
 		t.Fatalf("cipher: %v", err)
 	}
 	enq := &queue.Enqueuer{Store: mem, Hasher: mustHasher(t), Cipher: cipher, ConfigFingerprint: "cfg-suite", Now: now}
-	return cancelEnv{st: mem, enq: enq, cipher: cipher, owner: bulkOwner, now: now}
+	return cancelEnv{st: mem, enq: enq, cipher: cipher, owner: bulkOwner, now: now, bound: mem.SetCancelSweepLimit}
 }
 
 func TestCancel_StoreSuite_InMemory(t *testing.T) { cancelStoreSuite(t, memCancelEnv) }

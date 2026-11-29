@@ -51,6 +51,10 @@ func main() {
 		log.Fatalf("secrets: %v", err)
 	}
 	log.Printf("secrets: %s", sec.String()) // redacted — presence only
+	// ADR-0026: the operator key hashes must parse and must not be the front-door token's; the process does not start otherwise.
+	if err := checkOperatorKeys(sec); err != nil {
+		log.Fatalf("secrets: %v", err)
+	}
 
 	// Hasher (Door 3) is wired only if a pepper is present; otherwise readiness reports not-ready.
 	var hasher *hash.Hasher
@@ -121,6 +125,15 @@ func buildAPI(appCtx context.Context, cfg config.Config, sec *secrets.Secrets, h
 	// DATABASE, not of whether this process wired /v1/verify: a control-plane that came up half-wired
 	// must still heal the table. Rides appCtx, so it lives for the process and stops on shutdown.
 	startRawPartitionMaintenance(appCtx, cfg, pg)
+	// ADR-0026: the operator API (Docs/operator-api.md) is mounted only if an operator key is configured, and only now that the store is open; the overrides an earlier run stored
+	// are installed before anything else is built, so every consumer below starts from the configuration in force. waker is the API's handle on the health watcher built later.
+	waker := &auditWaker{}
+	wireOperator(appCtx, srv, sec, pg, waker, os.Getenv)
+	// ADR-0025: the cancel sweep's time budget (TM_CANCEL_SWEEP_BUDGET_MS) is handed to the store BEFORE it serves a request, and the maintenance loop that
+	// finishes the cancels nobody repeats starts beside the partition loop for the same reason: it is a property of the database, not of whether this
+	// process went on to wire the queue.
+	pg.SetCancelSweep(cfg.CancelSweepBudget(), 0)
+	startCancelSweepMaintenance(appCtx, cfg, pg)
 	def, err := policy.ColdEmailDefinition()
 	if err != nil {
 		log.Printf("verify: policy load failed (%v) — /v1/verify not wired", err)
@@ -140,7 +153,7 @@ func buildAPI(appCtx context.Context, cfg config.Config, sec *secrets.Secrets, h
 	// exists. Otherwise the orchestrator stays cheap-layers-only (P1 steady state / Rung 3). P3 also
 	// registers each node in the `nodes` table (provisioning) + starts the minimal re-audit ticker
 	// (which rides appCtx so it lives for the whole process, not the 10s setup ctx).
-	smtpDeps, cfgFingerprint := buildSMTP(ctx, appCtx, cfg, sec, pg)
+	smtpDeps, cfgFingerprint := buildSMTP(ctx, appCtx, cfg, sec, pg, srv.Live(), waker)
 
 	// P6 (§3): wire the external-fallback stage IFF it is deliberately enabled (Fallback==enabled AND
 	// the §7.4 DPA confirmed) AND a vendor key is loaded. Otherwise externalDeps is nil → the layer
@@ -148,6 +161,9 @@ func buildAPI(appCtx context.Context, cfg config.Config, sec *secrets.Secrets, h
 	// discipline: three independent affirmative switches, or no egress. The global-fallback-kill
 	// (Fallback==off) forces it off regardless (ExternalFallbackEnabled returns false).
 	externalDeps := buildExternal(cfg, sec)
+	if externalDeps != nil {
+		externalDeps.Live = externalLiveFrom(srv.Live()) // ADR-0026: the spend caps, the breaker and the fallback kill are read live at each vendor decision
+	}
 
 	// P7 (§4.6/§5.4): wire the flywheel's two LIVE-PATH touches (the historical-bounce gate + the
 	// calibrated-confidence read). Both default OFF (opt-in flags) so a fresh P7 system behaves
@@ -257,6 +273,7 @@ func loadOptOutPolicy(ctx context.Context, st policyEnsurer) *policy.Definition 
 // def is the default policy; extra are the other policies the module serves (the opt-out twin, ADR-0024): the drainer resolves a work item's policy by the
 // (key, version) the item was enqueued under, so a policy the API accepts and the resolver does not know would settle its items unknown/unknown_error.
 func buildQueue(appCtx context.Context, cfg config.Config, sec *secrets.Secrets, pg *store.PG, orch *orchestrator.Orchestrator, hasher *hash.Hasher, def *policy.Definition, srv *api.Server, cfgFingerprint string, extra ...*policy.Definition) {
+	live := srv.Live() // ADR-0026: the one accessor of the dials the operator API can change; the drainer reads its rung and its tunables through it
 	key, prev, ok := sec.QueueAddrKey()
 	if !ok {
 		log.Printf("queue: %s not set — bulk endpoint disabled (won't store plaintext without the DR-4 key)", secrets.EnvQueueAddrKey)
@@ -301,7 +318,8 @@ func buildQueue(appCtx context.Context, cfg config.Config, sec *secrets.Secrets,
 		// accepting and storing work while THE DRAINER IS STOPPED. This is the line that makes the
 		// rung real — before it, TM_FRONTDOOR_MODE=accept_and_defer validated and did nothing.
 		// A closure over cfg, not a bool, so the decision is made per tick.
-		Paused: func() bool { return cfg.KillSwitch.VerdictProductionPaused() },
+		Paused:   livePaused(live), // ADR-0026: the rung as it stands at THIS tick (the operator API moves it live); the closure over the start-up config could never see a change
+		Tunables: drainTunablesFrom(live),
 	})
 	if err != nil {
 		log.Printf("queue: drainer init failed (%v) — bulk submissions will enqueue but NOT drain until fixed", err)
@@ -310,11 +328,11 @@ func buildQueue(appCtx context.Context, cfg config.Config, sec *secrets.Secrets,
 	}
 	log.Printf("queue: bulk endpoint wired; drainer starting (lease_ttl=%s max_smtp=%s max_attempts=%d max_age=%s error_max_attempts=%d)",
 		leaseTTL, maxSMTP, cfg.Dials.QueueMaxAttempts, cfg.QueueMaxRetryAge(), cfg.Dials.QueueErrorMaxAttempts)
-	if cfg.KillSwitch.VerdictProductionPaused() {
+	if live.Get().KillSwitch.VerdictProductionPaused() {
 		// Loud at boot, not just at the first tick: starting a brain that is ALREADY at Rung 4 is a
 		// deliberate act, and the operator must see the process agree with the config it was handed.
 		log.Printf("queue: drainer starts PAUSED (frontdoor=%s, kill-switch Rung 4) — bulk submissions are accepted and stored durably; NOTHING will be processed until the rung is released",
-			cfg.KillSwitch.FrontDoor)
+			live.Get().KillSwitch.FrontDoor)
 	}
 	go drainer.Run(appCtx)
 	srv.WithQueueStatus(true, "")
@@ -475,7 +493,7 @@ func (p policyResolver) Resolve(_ context.Context, key string, version int) (*po
 // placeholder. If SMTP is off, no node exists, or the config fetch fails, it returns
 // (nil, P1-fingerprint): the brain degrades to cheap-layers-only rather than SMTP on an unknown
 // engine config (harden-toward-unknown / §4.6 "refuse a confident fingerprint" on failure).
-func buildSMTP(ctx, appCtx context.Context, cfg config.Config, sec *secrets.Secrets, pg *store.PG) (*orchestrator.SMTPDeps, string) {
+func buildSMTP(ctx, appCtx context.Context, cfg config.Config, sec *secrets.Secrets, pg *store.PG, live *config.Live, waker *auditWaker) (*orchestrator.SMTPDeps, string) {
 	fallback := cfg.ConfigFingerprint() // P1 engine=unconfigured fingerprint
 	if !cfg.SMTPEnabled() || len(cfg.Nodes) == 0 {
 		return nil, fallback
@@ -575,7 +593,7 @@ func buildSMTP(ctx, appCtx context.Context, cfg config.Config, sec *secrets.Secr
 	// watcher performs ZERO live block-rate mutation until an owner promotes A1 to auto (the
 	// fresh-system invariant). Audit-red (A2) + canary (A3) stay auto. Runs on the process-lifetime
 	// appCtx (cancelled on shutdown), the single writer of nodes.status (§5.1).
-	startHealthWatcher(appCtx, cfg, client, pg, tokenFor)
+	startHealthWatcher(appCtx, cfg, client, pg, tokenFor, live, waker)
 
 	return &orchestrator.SMTPDeps{
 		Client:         client,
@@ -592,7 +610,9 @@ func buildSMTP(ctx, appCtx context.Context, cfg config.Config, sec *secrets.Secr
 		CanarySampleN: cfg.Dials.CanarySampleN,   // §5.4/GAP-30: canary domain-sample rate (real samples in a healthy pool)
 		// Phase 4 (§4): the per-provider rate limiter + a real jitter sleeper.
 		Limiter: limiter,
-		Sleep:   time.Sleep,
+		// ADR-0026: the four reloadable SMTP-stage dials are read per check through the live accessor; the static fields above are what a hand-built SMTPDeps (a test) uses.
+		Tunables: smtpTunablesFrom(live),
+		Sleep:    time.Sleep,
 	}, fingerprint
 }
 
@@ -613,7 +633,16 @@ func startRawPartitionMaintenance(ctx context.Context, cfg config.Config, rp sto
 	go store.RunRawPartitionMaintenance(ctx, rp, cfg.Dials.RawPartitionMonthsAhead, cfg.RawPartitionMaintainInterval(), log.Printf)
 }
 
-func startHealthWatcher(ctx context.Context, cfg config.Config, client *node.HTTPClient, pg *store.PG, tokenFor func(string) string) {
+// startCancelSweepMaintenance launches the ADR-0025 loop on ctx: it finishes the sweep of every cancelled job that still holds unclaimed rows, so a job
+// converges even when no caller repeats the cancel. It takes the narrow store.CancelSweeper (not *store.PG) so the wiring is testable without a database,
+// and it reads the budget from the config dial: nothing is hardcoded here but the two cadences, which the store owns.
+func startCancelSweepMaintenance(ctx context.Context, cfg config.Config, sw store.CancelSweeper) {
+	log.Printf("cancel-sweep: maintenance starting (budget %s per pass; rechecks every %s after a pass that moved rows, every %s otherwise)",
+		cfg.CancelSweepBudget(), store.CancelSweepBusyEvery, store.CancelSweepIdleEvery)
+	go store.RunCancelSweepMaintenance(ctx, sw, cfg.CancelSweepBudget(), store.CancelSweepBusyEvery, store.CancelSweepIdleEvery, log.Printf)
+}
+
+func startHealthWatcher(ctx context.Context, cfg config.Config, client *node.HTTPClient, pg *store.PG, tokenFor func(string) string, live *config.Live, waker *auditWaker) {
 	pool := make([]health.WatchedNode, 0, len(cfg.Nodes))
 	for _, nd := range cfg.Nodes {
 		if !nd.Enabled {
@@ -645,8 +674,10 @@ func startHealthWatcher(ctx context.Context, cfg config.Config, client *node.HTT
 	}
 	w := health.NewWatcher(health.Deps{
 		Audit: sched, Liveness: client, BlockRate: pg, Status: pg,
+		CanaryCap: func() int { return live.Get().Dials.CanaryWarmupCap }, // ADR-0026: read at each recovery
 	}, params, cfg.BlockRateWindow(), cfg.Dials.CanaryWarmupCap)
 	log.Printf("health-watcher: starting (cadence=%s window=%s block_mode=%s fleet_brake=%d%%)",
 		cfg.WatcherCadence(), cfg.BlockRateWindow(), blockMode, cfg.Dials.FleetWidePct)
+	waker.set(w) // the operator API's re-audit wakes this loop (a no-op when the API is not mounted)
 	go w.Run(ctx, pool, cfg.WatcherCadence())
 }

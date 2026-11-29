@@ -11,6 +11,11 @@ maintained by hope. Four tests in `control-plane/internal/api/routes_contract_te
 | `TestRoutes_WrongVerbIsTheEnvelopeNotServeMuxsPlainText` | 30 wrong-verb combinations, all envelope, correct `Allow` | B85 (405 body regressed to plain text), B87 (`Allow` drifted) |
 | `TestRoutes_HandlerIsALoopOverRoutes` | exactly three `mux.HandleFunc` registrations — no route bypasses `Routes()` | B83 (route registered outside the table) |
 
+**This contract is the CALLERS' surface only.** Module 1's operator API (nodes, per-node warm-up cap, live dials; its own bearer key, its own error table, its own audit) is a
+separate subtree with a separate contract, [`operator-api.md`](operator-api.md) (ADR-0026). Its routes are deliberately NOT in `Routes()` and not in the table below: they
+are mounted beside it only when an operator key is configured, and `internal/operator/docs_test.go` holds that document to its own served set. Nothing in this document changed
+because of it.
+
 **Why the fourth test is a source scan.** A route registered directly on the mux is invisible from
 outside the process unless you already know its path, so no probe finds it. B83 demonstrated this
 rather than assuming it: with an extra `mux.HandleFunc("GET /v1/quickdebug", …)` in `Handler()`, the
@@ -43,7 +48,7 @@ Every route this module serves. `{id}` is a ServeMux wildcard.
 | `POST` | `/v1/verify/bulk` | per-caller key **required** (PN-13) | Submit a bulk job as `addresses` **or** `items` (each row with a caller `item_id`); returns a job handle (§7). **Idempotent on an optional `Idempotency-Key` header** (below). Row identity and dedup scope: [`bulk-item-identity.md`](bulk-item-identity.md) |
 | `GET` | `/v1/jobs/{id}` | per-caller key **required** (PN-13) | Job progress counts **over input rows** (`pending` reaches 0 when complete), the job's **`totals`** (below, `cancelled` included) and `cancel_requested`, from one consistent read, scoped to the owning caller (D1 tenancy). `{id}` must be a UUID (else 400) |
 | `GET` | `/v1/jobs/{id}/results` | per-caller key **required** (PN-13) | One result per input row that has an outcome, **ordered by `ordinal`**, cursor-paginated (cursor = the last row returned); each is the `/v1/verify` object plus `ordinal` and `item_id`; a row cancelled before its check began is served with status `cancelled` and no verdict (below). **Stable once `complete` is true** (below). `{id}` must be a UUID (else 400) |
-| `POST` | `/v1/jobs/{id}/cancel` | per-caller key **required** (PN-13) | Cancel a bulk job (below, "Cancelling a job"): every row not yet claimed becomes `cancelled` (free, no verdict); rows already leased or in flight finish and settle. **Idempotent**: a repeat, and a cancel of a job that had already finished, are `200` no-ops that say so (`cancel_outcome`). Scoped to the owning caller exactly like the two reads above (another caller's job is the same `404` as an absent one). `{id}` must be a UUID (else 400). No body |
+| `POST` | `/v1/jobs/{id}/cancel` | per-caller key **required** (PN-13) | Cancel a bulk job (below, "Cancelling a job"): every row not yet claimed becomes `cancelled` (free, no verdict); rows already leased or in flight finish and settle. **Idempotent**: a repeat, and a cancel of a job that had already finished, are `200` no-ops that say so (`cancel_outcome`). **Bounded**: the call answers within a time budget however large the job, and says how many rows it has not yet swept (`remaining`; ADR-0025). Scoped to the owning caller exactly like the two reads above (another caller's job is the same `404` as an absent one). `{id}` must be a UUID (else 400). No body |
 | `GET` | `/v1/describe` | per-caller key **required** | The module's self-description in the shape family of modules 2 and 3 (below): routes, schemas, vocabularies read from the code's own constants, error codes, whether a vendor answer can happen now (`vendor_fallback.reachable`) and the key of the policy that opts a job out of the vendor (`vendor_fallback.opt_out_policy`) |
 | `GET` | `/healthz` | none | Liveness: the process is up. Additive `at` timestamp (item 10) |
 | `GET` | `/readyz` | none | Readiness with secret PRESENCE only, never values. 503 `not_ready` unless `pepper`, `db` and (once declared) `queue` are all true; a not-ready queue adds `reasons` (below) |
@@ -193,11 +198,11 @@ After a stop or crash the leased batch that died with the process is ended `canc
 (`operator-runbook.md` §5.2), so such a job completes one lease TTL after the cancel, not at once.
 
 **The answer.** `200` with the job's status (the same body as `GET /v1/jobs/{id}`, read in one consistent snapshot taken after the cancel)
-plus **`cancel_outcome`**:
+plus **`cancel_outcome`** and, since ADR-0025, **`remaining`** (below):
 
 | `cancel_outcome` | Means | State change |
 |---|---|---|
-| `cancelled` | this call cancelled the job: `cancel_requested` is now `true` and every unclaimed row is `cancelled` | yes |
+| `cancelled` | this call cancelled the job: `cancel_requested` is now `true` and every unclaimed row is `cancelled`, or is counted in `remaining` when the sweep ran out of its time budget (below) | yes |
 | `already_cancelled` | the job was already cancelled by an earlier call (a repeat is **never an error**) | none |
 | `already_complete` | every row was already final before this call, so there was nothing to cancel; **the job is not marked cancelled** (`cancel_requested` stays `false`) | none |
 
@@ -206,8 +211,25 @@ plus **`cancel_outcome`**:
  "counts": {"total": 10, "settled": 4, "pending": 2, "cancelled": 4},
  "totals": {"submitted": 10, "settled": 4, "pending": 2, "duplicates": 1, "malformed": 1, "cancelled": 4,
             "by_status": {"valid": 3, "invalid": 1, "risky": 0, "unknown": 0}},
- "processing_paused": false, "cancel_requested": true, "cancel_outcome": "cancelled"}
+ "processing_paused": false, "cancel_requested": true, "cancel_outcome": "cancelled", "remaining": 0}
 ```
+
+**The sweep is bounded, and `remaining` says how much is left (ADR-0025; additive).** A cancel commits `cancel_requested` **first**, in a short transaction, and then moves
+the job's unclaimed rows to `cancelled` in chunks of 5,000, each its own transaction, until none is left or the call's **time budget** (`TM_CANCEL_SWEEP_BUDGET_MS`,
+default 8000 ms, below the platform's 15 s per attempt) is used. A job of a few thousand rows is swept inside the call, as before, and `remaining` is `0`. A job of tens of
+thousands of rows may not be: the call then answers `200`, with the **same** `cancel_outcome` it would have given, and `remaining` is the number of the job's work items still
+waiting to be swept (`ready` or `waiting_retry`; one per distinct address, the rows of a repeated address sharing one; items in flight are **not** counted, they finish and
+settle). What a caller can rely on:
+
+- **`remaining > 0` is not an error and the job is not stuck.** From the moment the first call returned, **nothing of the job can be claimed or probed** (the claim excludes the
+  items of a cancelled job in its own statement), so the unswept rows cost nothing and are checked by nobody. They are swept by the next repeat of the call (each repeat
+  answers `already_cancelled` and sweeps another budget's worth) and by a maintenance loop in the module, so a job converges even if no caller repeats.
+- **`complete` is the end.** While rows are unswept the job is **not** `complete` (they are not final) and `pending > 0`; it becomes `complete` once the unswept rows and the
+  in-flight rows are final. A caller that already repeats the cancel until `complete` (the platform does) needs no change; one that wants to stop earlier may stop repeating when
+  `remaining` is `0` and wait for the in-flight rows.
+- **A call that is cut off by its caller keeps its progress.** Every finished chunk is committed, `cancel_requested` stays `true`, and the next call continues from there; before
+  ADR-0025 a cut-off call rolled the whole sweep back and the next one started over, which is how a cancel of a 100,000-row job never finished.
+- `remaining` is on the **cancel answer only**; `GET /v1/jobs/{id}` is unchanged. It is `0` for `already_complete`. `describe` lists it in `job_cancel_response`.
 
 **The arithmetic.** In every answer and every status read, `totals.submitted = totals.settled + totals.cancelled + totals.pending` (and the
 same in `counts`: `total = settled + cancelled + pending`). A job is **complete when every row is final, cancelled included**, and then
@@ -247,6 +269,16 @@ probed once. **One honest limit:** the step the drainer calls to check one addre
 **node** (Ruby truemail), which this module's Go CI does not start; in that test it is a client speaking real SMTP over a real TCP socket to the
 counting listener. The module's own socket-level node harness (`verifier-node/truemail-rack/test/p2`, `smtp_mock`) is Ruby, runs out of band and is
 not in CI; the cancel through the node itself is therefore not run by CI.
+
+**The bounded sweep (ADR-0025) is held by** `TestCancel_ABoundedSweepAnswersRemaining_*` and `TestCancel_RemainingIsOnEveryAnswer_*` (the handler in memory: `remaining`, the
+claim refusing the unswept rows, repeats converging, the describe schema, each with a paired control), by the last subtest of the store suite that both stores meet, by
+`TestRunCancelSweepMaintenance_*` (the maintenance loop), and, over **real Postgres at 100,000 rows through the handler with the platform's 15 s request timeout**, by
+`TestPGCancel_AHundredThousandRowJob_IsCancelledInTime_AndEverythingReadsBackFast` (one call answers in under 12 s, repeats converge inside 60 s, the status route says
+complete with 100,000 cancelled, and the results walked in pages of 1,000 serve every row once with each page fast; every duration is logged),
+`TestPGCancel_ASlowStack_NeverLosesProgress_AndConvergesByRepetition` (the same on a stack made slow on purpose, including a call cut off mid-sweep that keeps its chunks) and its
+paired control `TestPGCancel_Control_TheSingleStatementSweepLosesEverythingWhenTheRequestTimesOut` (the pre-0025 algorithm, under the same slowness and a deadline, keeps nothing).
+**The honest limit:** those three, `store.TestRuntimeAsVerifyApp/cancel_sweep_bounded` and `TestBuildAPI_StartsCancelSweepMaintenance` need a database and run only in CI; the
+figures they log are the CI runner's, not the production stack's, and the slow-stack test fixes its per-row cost by construction rather than measuring a disk.
 
 ### Job ids and the results cursor are validated, not guessed (close-out A3)
 

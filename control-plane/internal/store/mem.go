@@ -63,6 +63,10 @@ type MemStore struct {
 	regSeq    map[string]int64
 	auditSeq  map[string]int64
 
+	// cancelLimit (ADR-0025): when > 0 a CancelJob call sweeps at most this many unclaimed items and leaves the rest for the next call or for
+	// SweepCancelledJobs; the in-memory form of Postgres's bounded sweep, set by SetCancelSweepLimit. 0 (the default) sweeps them all.
+	cancelLimit int
+
 	// Phase 6 (§5/§6) — the append-only external-verifier call log (spend + provenance). Tests read
 	// it to assert spend-once (exactly one row per settled escalation, even under a reclaim).
 	ExternalCalls []ExternalCallRow

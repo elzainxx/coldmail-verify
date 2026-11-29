@@ -69,7 +69,7 @@ var routeMetas = map[string]routeMeta{
 		Description:       "One result per input row that has an outcome, in ordinal order, cursor-paged. A row cancelled before its check began is served with status cancelled and no verdict. Stable once the job is complete.",
 		ResponseSchemaRef: "#/schemas/job_results_response"},
 	"POST /v1/jobs/{id}/cancel": {ID: "verify.bulk.cancel", Auth: authPerCallerKey,
-		Description:       "Cancel a job: every row not yet claimed becomes cancelled (free, no verdict); rows already leased or in flight finish and settle. Idempotent: a repeat, and a cancel of a job that already finished, are 200 no-ops that say so (cancel_outcome). The answer is the job status.",
+		Description:       "Cancel a job: every row not yet claimed becomes cancelled (free, no verdict); rows already leased or in flight finish and settle. Idempotent: a repeat, and a cancel of a job that already finished, are 200 no-ops that say so (cancel_outcome). The answer is the job status plus cancel_outcome and remaining (the rows the bounded sweep has not reached yet: repeat the call while it is above 0; they cannot be claimed meanwhile).",
 		ResponseSchemaRef: "#/schemas/job_cancel_response"},
 	"GET /v1/describe": {ID: "describe", Auth: authPerCallerKey,
 		Description: "This document."},
@@ -294,7 +294,7 @@ func (s *Server) handleDescribe(w http.ResponseWriter, r *http.Request) {
 // it is false (nothing could escalate).
 func (s *Server) vendorReachable() bool {
 	namesVendor, optsIn := s.defPolicy.ExternalGateFacts()
-	return s.cfg.VendorGate(s.getenv, namesVendor, optsIn).Reachable()
+	return s.config().VendorGate(s.getenv, namesVendor, optsIn).Reachable()
 }
 
 // ── schemas ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -375,7 +375,7 @@ func describedSchemas() map[string]any {
 
 // jobStatusSchema is the shape of GET /v1/jobs/{id} and, with withCancelOutcome, of the answer to POST /v1/jobs/{id}/cancel (the same body plus
 // cancel_outcome). One definition, so the two cannot be described differently. The 0020 additions (counts.cancelled, totals.cancelled, cancel_requested,
-// and the cancel route's cancel_outcome) are ADDITIVE keys: every key that existed before is present with the meaning it had.
+// and the cancel route's cancel_outcome and remaining) are ADDITIVE keys: every key that existed before is present with the meaning it had.
 func jobStatusSchema(withCancelOutcome bool) map[string]any {
 	str := map[string]any{"type": "string"}
 	boolT := map[string]any{"type": "boolean"}
@@ -394,6 +394,9 @@ func jobStatusSchema(withCancelOutcome bool) map[string]any {
 	if withCancelOutcome {
 		props["cancel_outcome"] = schVocab("cancel_outcome")
 		required = append(required, "cancel_outcome")
+		// ADR-0025: the rows the (bounded) sweep has not reached yet; 0 when it is done. Always present on the cancel answer, never on the status read.
+		props["remaining"] = intT
+		required = append(required, "remaining")
 	}
 	return schObj(props, required...)
 }

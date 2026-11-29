@@ -284,6 +284,18 @@ type Dials struct {
 	// loader rejects it) and <= 120 (the migration's own bound).
 	RawPartitionMonthsAhead             int // how many FUTURE months of partitions to keep created, beyond the current one; 3
 	RawPartitionMaintainIntervalSeconds int // how often the maintenance loop re-checks; 21600 (6h). Idempotent, so cheap.
+
+	// ADR-0025 — the cancel sweep's time budget. POST /v1/jobs/{id}/cancel commits cancelled_at and then moves the job's unclaimed rows in bounded chunks;
+	// one call keeps taking chunks for at most this long (milliseconds) and then answers with whatever is left (`remaining`), the rest being swept by the
+	// next repeat of the call and by the maintenance loop. It must stay BELOW the caller's per-attempt timeout (the platform's is 15000 ms), or the answer
+	// arrives after the caller has stopped listening. Range 100..30000; 8000 by default. Also the budget of one maintenance pass.
+	CancelSweepBudgetMS int
+
+	// ADR-0026 — the operator API (Docs/operator-api.md). WarmupCapCeiling is the hard limit on a warm-up cap set through the API (TM_WARMUP_CAP_CEILING, default
+	// 5000; restart-only, so the API cannot move the limit it is held to; 0 in a hand-built Config means the default). OperatorRatePerMinute is the rate limit of
+	// the API's authenticated requests (TM_OPERATOR_RATE_PER_MINUTE, default 120, reloadable; 0 means the default).
+	WarmupCapCeiling      int
+	OperatorRatePerMinute int
 }
 
 // ── Policy / structural feature-flags (shape frozen, contents dial) ─────────────────
@@ -522,6 +534,18 @@ func (c Config) RawPartitionMaintainInterval() time.Duration {
 	return time.Duration(c.Dials.RawPartitionMaintainIntervalSeconds) * time.Second
 }
 
+// Cancel sweep budget bounds in milliseconds (the default is 8000). The floor keeps a call from being a single chunk by accident of a typo; the ceiling is
+// where a call would outlast any caller's timeout and the budget stops meaning anything.
+const (
+	CancelSweepBudgetMinMS = 100
+	CancelSweepBudgetMaxMS = 30000
+)
+
+// CancelSweepBudget is TM_CANCEL_SWEEP_BUDGET_MS as a duration (ADR-0025).
+func (c Config) CancelSweepBudget() time.Duration {
+	return time.Duration(c.Dials.CancelSweepBudgetMS) * time.Millisecond
+}
+
 func (c Config) RecalCadence() time.Duration {
 	return time.Duration(c.Dials.RecalCadenceSeconds) * time.Second
 }
@@ -703,6 +727,11 @@ func Defaults() Config {
 
 			RawPartitionMonthsAhead:             3,     // ADR-0017: three months of headroom; a failing loop has ~3 months of warning in its logs before any write fails
 			RawPartitionMaintainIntervalSeconds: 21600, // ADR-0017: 6h — the call is idempotent and cheap, so frequent is fine and shortens recovery after an outage
+
+			CancelSweepBudgetMS: 8000, // ADR-0025: one cancel call sweeps for at most 8 s, which is under the platform's 15 s per-attempt timeout
+
+			WarmupCapCeiling:      DefaultWarmupCapCeiling,      // ADR-0026: no node's warm-up cap may be set above this through the operator API
+			OperatorRatePerMinute: DefaultOperatorRatePerMinute, // ADR-0026: authenticated operator requests per minute
 		},
 		Policy:                    Policy{DefaultPolicyKey: "cold-email"},
 		ExternalZeroBounceKeyEnv:  DefaultZeroBounceKeyEnv,
@@ -717,41 +746,20 @@ func Defaults() Config {
 func Load(getenv func(string) string) (Config, error) {
 	c := Defaults()
 
-	if v := getenv("TM_ENV"); v != "" {
-		c.Env = v
-	}
-	if v := getenv("TM_LISTEN_ADDR"); v != "" {
-		c.ListenAddr = v
-	}
-	if v := getenv("TM_DATABASE_URL"); v != "" {
-		c.DatabaseURL = v
-	}
-	// Cache TTL dial (OQ-9): an operator MAY set it; absent => stays UNSET (no caching).
-	if v := getenv("TM_CACHE_TTL_SECONDS"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 0 {
-			return c, fmt.Errorf("config: invalid TM_CACHE_TTL_SECONDS %q", v)
+	// Every dial in the registry (dials.go) is read here with ITS OWN parser: the one the operator API's override uses too, so the environment and an override can
+	// never disagree about what a value means. The order is the registry's. A dial the registry lists but does not parse (the node family, the secrets, the cancel
+	// sweep's budget below) is read by its own code.
+	for _, d := range registry {
+		if !d.Readable() {
+			continue
 		}
-		c.Dials.CacheTTLSeconds = Dial{Value: n, Set: true}
-	}
-	// SMTP client deadline dial (P2 §6.5): the brain's own budget on a /v1/verify call.
-	if v := getenv("TM_SMTP_CLIENT_DEADLINE_MS"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n <= 0 {
-			return c, fmt.Errorf("config: invalid TM_SMTP_CLIENT_DEADLINE_MS %q", v)
+		if v := getenv(d.Env); v != "" {
+			if err := d.Parse(&c, v); err != nil {
+				return c, err
+			}
 		}
-		c.Dials.SMTPClientDeadlineMS = Dial{Value: n, Set: true}
 	}
-	// Kill-switch env overrides (operator can pull a rung without a redeploy).
-	if v := getenv("TM_SMTP_MODE"); v != "" {
-		c.KillSwitch.SMTP = SMTPMode(v)
-	}
-	if v := getenv("TM_FALLBACK_MODE"); v != "" {
-		c.KillSwitch.Fallback = FallbackMode(v)
-	}
-	if v := getenv("TM_FRONTDOOR_MODE"); v != "" {
-		c.KillSwitch.FrontDoor = FrontDoorMode(v)
-	}
+
 	// The node LIST from env (Door 5). Node #1 uses the bare TM_NODE_* keys (the P0/P3 shape); nodes
 	// #2..#N use numbered keys TM_NODE_<i>_* (i≥2). This is how P4 proves "add node #2 = +1 config
 	// line" (§7/GAP-31): standing up a second node is a CONFIG edit — a numbered env block — with ZERO
@@ -786,162 +794,14 @@ func Load(getenv func(string) string) (Config, error) {
 		})
 	}
 
-	// Phase-3 audit/warmup dial overrides (§4.5/§5.2). Each is optional; absent => the safe default.
-	// (TM_AUDIT_INTERVAL_SECONDS and TM_AUDIT_RECOVER_GREENS are intentionally NOT read: the P4
-	// health-watcher subsumed the P3 re-audit ticker, so the live re-audit cadence is
-	// TM_WATCHER_CADENCE_SECONDS and the recover-green count is TM_CANARY_RECOVER_GREENS. The two
-	// TM_AUDIT_* vars were settable-but-ignored aliases — removed in the Phase-8 sweep so an operator
-	// can't set a knob that silently does nothing. Only the consumed staleness window remains.)
-	if v := getenv("TM_AUDIT_MAX_AGE_SECONDS"); v != "" {
+	// ADR-0025: the cancel sweep's time budget, in milliseconds. Bounded both ways (see CancelSweepBudgetMinMS / MaxMS); the error never echoes more than
+	// the key name and the range.
+	if v := getenv("TM_CANCEL_SWEEP_BUDGET_MS"); v != "" {
 		n, err := strconv.Atoi(v)
-		if err != nil || n <= 0 {
-			return c, fmt.Errorf("config: invalid TM_AUDIT_MAX_AGE_SECONDS %q", v)
+		if err != nil || n < CancelSweepBudgetMinMS || n > CancelSweepBudgetMaxMS {
+			return c, fmt.Errorf("config: invalid TM_CANCEL_SWEEP_BUDGET_MS (must be an integer in %d..%d)", CancelSweepBudgetMinMS, CancelSweepBudgetMaxMS)
 		}
-		c.Dials.AuditMaxAgeSeconds = n
-	}
-	if v := getenv("TM_WARMUP_DAILY_CAP"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 0 {
-			return c, fmt.Errorf("config: invalid TM_WARMUP_DAILY_CAP %q", v)
-		}
-		c.Dials.WarmupDailyCap = n
-	}
-
-	// Phase-4 health-watcher dial overrides (§5). Each optional; absent => the safe default. All are
-	// non-negative (a 0 cadence disables the loop; 0 fleet-pct is clamped to the safe default in the
-	// health package's withDefaults, so the brake is never accidentally disabled — GAP-28).
-	for _, d := range []struct {
-		env  string
-		dst  *int
-		zero bool // true => allow 0 (e.g. cadence 0 = one-shot)
-	}{
-		{"TM_WATCHER_CADENCE_SECONDS", &c.Dials.WatcherCadenceSeconds, true},
-		{"TM_BLOCK_RATE_WINDOW_SECONDS", &c.Dials.BlockRateWindowSeconds, false},
-		{"TM_BLOCK_MIN_SAMPLES", &c.Dials.BlockMinSamples, false},
-		{"TM_BLOCK_QUAR_THRESHOLD_PCT", &c.Dials.BlockQuarThresholdPct, false},
-		{"TM_BLOCK_RECOVER_THRESHOLD_PCT", &c.Dials.BlockRecoverThreshPct, false},
-		{"TM_CANARY_RECOVER_GREENS", &c.Dials.CanaryRecoverGreens, false},
-		{"TM_CANARY_MIN_SAMPLES", &c.Dials.CanaryMinSamples, false},
-		{"TM_CANARY_SAMPLE_N", &c.Dials.CanarySampleN, false},
-		{"TM_LIVENESS_MISSES", &c.Dials.LivenessMisses, false},
-		{"TM_FLEET_WIDE_PCT", &c.Dials.FleetWidePct, false},
-		{"TM_CANARY_WARMUP_CAP", &c.Dials.CanaryWarmupCap, false},
-		{"TM_POOL_ELIGIBLE_FLOOR", &c.Dials.PoolEligibleFloor, true},
-		{"TM_RATE_SATURATION_COUNT", &c.Dials.RateSaturationCount, true},
-		// Phase-5 queue dials (§4.2/§4.5/§5.2). All must be > 0 (a zero backoff/attempt/lease is
-		// nonsensical or unsafe); the drainer additionally fails fast if the lease TTL doesn't exceed
-		// the SMTP deadline (GAP-37), and Validate() guards the margin below.
-		{"TM_QUEUE_BACKOFF_BASE_SECONDS", &c.Dials.QueueBackoffBaseSeconds, false},
-		{"TM_QUEUE_BACKOFF_FACTOR", &c.Dials.QueueBackoffFactor, false},
-		{"TM_QUEUE_BACKOFF_CAP_SECONDS", &c.Dials.QueueBackoffCapSeconds, false},
-		{"TM_QUEUE_BACKOFF_JITTER_PCT", &c.Dials.QueueBackoffJitterPct, true}, // 0 jitter is legal (tests/degenerate)
-		{"TM_QUEUE_RATE_WAIT_SECONDS", &c.Dials.QueueRateWaitSeconds, false},
-		{"TM_QUEUE_MAX_ATTEMPTS", &c.Dials.QueueMaxAttempts, false},
-		{"TM_QUEUE_MAX_RETRY_AGE_SECONDS", &c.Dials.QueueMaxRetryAgeSeconds, false},
-		{"TM_QUEUE_LEASE_MARGIN_SECONDS", &c.Dials.QueueLeaseMarginSeconds, false},
-		{"TM_QUEUE_DRAIN_BATCH_SIZE", &c.Dials.QueueDrainBatchSize, false},
-		{"TM_QUEUE_DRAIN_IDLE_POLL_SECONDS", &c.Dials.QueueDrainIdlePollSeconds, false},
-		{"TM_QUEUE_ERROR_MAX_ATTEMPTS", &c.Dials.QueueErrorMaxAttempts, false}, // upper bound (50) is range-guarded in Validate
-		// Phase-6 external-fallback int dials (§5.3). ErrorRatePct 0 disables the error-rate breaker
-		// condition (budget ceilings still apply). Cooldown/samples 0 legal (degenerate; tests). All
-		// non-negative. (The §3.4 confidence cap is NOT here — it is the per-policy external.confidence_cap.)
-		{"TM_EXTERNAL_ERROR_RATE_PCT", &c.Dials.ExternalErrorRatePct, true},
-		{"TM_EXTERNAL_ERROR_MIN_SAMPLES", &c.Dials.ExternalErrorMinSamples, true},
-		{"TM_EXTERNAL_BREAKER_COOLDOWN_SECONDS", &c.Dials.ExternalBreakerCooldownSeconds, true},
-		// ZeroBounce hard daily spend cap (vendor credits): a non-negative integer, 0 = NO calls allowed.
-		{"TM_EXTERNAL_DAILY_SPEND_CAP", &c.Dials.ExternalDailySpendCap, true},
-		// Phase-7 flywheel int dials (§4.6/§5/§6). All non-negative; the brake fraction/window/up-step
-		// are additionally range-guarded in Validate (a silently-disabled brake is the P4 lesson-b hole).
-		{"TM_HISTORICAL_BOUNCE_TTL_DAYS", &c.Dials.HistoricalBounceTTLDays, true},
-		{"TM_HISTORICAL_BOUNCE_MIN_N", &c.Dials.HistoricalBounceMinN, true},
-		{"TM_HISTORICAL_BOUNCE_PENALTY", &c.Dials.HistoricalBouncePenalty, true},
-		{"TM_RECAL_MIN_BUCKET_SAMPLES", &c.Dials.RecalMinBucketSamples, false},
-		{"TM_RECAL_MAX_STEP", &c.Dials.RecalMaxStep, false},
-		{"TM_RECAL_UP_STEP_PCT", &c.Dials.RecalUpStepPct, false},
-		{"TM_RECAL_BRAKE_WINDOW_CYCLES", &c.Dials.RecalBrakeWindowCycles, false},
-		{"TM_RECAL_BRAKE_BUCKET_PCT", &c.Dials.RecalBrakeBucketPct, false},
-		{"TM_RECAL_BRAKE_MIN_BUCKETS", &c.Dials.RecalBrakeMinBuckets, false},
-		{"TM_RECAL_CADENCE_SECONDS", &c.Dials.RecalCadenceSeconds, true},
-		// ADR-0017: verification_raw partition maintenance. Both must be > 0 (zero headroom IS the cliff;
-		// a zero interval would never re-check). MonthsAhead's upper bound is range-guarded in Validate.
-		{"TM_RAW_PARTITION_MONTHS_AHEAD", &c.Dials.RawPartitionMonthsAhead, false},
-		{"TM_RAW_PARTITION_MAINTAIN_INTERVAL_SECONDS", &c.Dials.RawPartitionMaintainIntervalSeconds, false},
-	} {
-		if v := getenv(d.env); v != "" {
-			n, err := strconv.Atoi(v)
-			if err != nil || n < 0 || (!d.zero && n == 0) {
-				return c, fmt.Errorf("config: invalid %s %q", d.env, v)
-			}
-			*d.dst = n
-		}
-	}
-
-	// Phase-5 submission-backpressure dial (§7.5) — owner OQ, stays UNSET unless an operator sets it
-	// (reads UNSET, never a guessed number). Only the CONSUMED one is wired: TM_QUEUE_BULK_MAX_ADDRESSES
-	// bounds the bulk surface. Max-in-flight-jobs / per-job-% are NOT wired (no enforcement path yet —
-	// a settable-but-ignored knob is a silent footgun; they land with the phase that enforces them).
-	if v := getenv("TM_QUEUE_BULK_MAX_ADDRESSES"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n <= 0 {
-			return c, fmt.Errorf("config: invalid TM_QUEUE_BULK_MAX_ADDRESSES %q (must be > 0)", v)
-		}
-		c.Dials.QueueBulkMaxAddresses = Dial{Value: n, Set: true}
-	}
-
-	// Phase-6 external-spend ceiling dials (§5.2) — owner OQ, stay UNSET unless an operator sets them
-	// (read UNSET, never a guessed number; an UNSET cap is "not enforced", never "unbounded spend" —
-	// the layer only egresses when deliberately enabled). Each must be > 0 when set.
-	for _, d := range []struct {
-		env string
-		dst *Dial
-	}{
-		{"TM_EXTERNAL_DAILY_CAP", &c.Dials.ExternalDailyCap},
-		{"TM_EXTERNAL_MONTHLY_CAP", &c.Dials.ExternalMonthlyCap},
-		{"TM_EXTERNAL_PER_JOB_CAP", &c.Dials.ExternalPerJobCap},
-		{"TM_EXTERNAL_RATE_CEILING", &c.Dials.ExternalRateCeiling},
-	} {
-		if v := getenv(d.env); v != "" {
-			n, err := strconv.Atoi(v)
-			if err != nil || n <= 0 {
-				return c, fmt.Errorf("config: invalid %s %q (must be > 0)", d.env, v)
-			}
-			*d.dst = Dial{Value: n, Set: true}
-		}
-	}
-
-	// Phase-6 §7.4 DPA enablement gate (default FALSE): the layer stays disabled until the operator
-	// asserts the DPA/due-diligence checklist has passed. Enabling pre-DPA = unlawful sub-processing,
-	// so this is deliberately a separate, explicit affirmative flag — NOT implied by the kill-switch
-	// rung or the vendor key. Only the exact string "true" turns it on.
-	if getenv("TM_EXTERNAL_DPA_CONFIRMED") == "true" {
-		c.ExternalDPAConfirmed = true
-	}
-
-	// ZeroBounce vendor dials (Docs/vendor-zerobounce.md). None of them enables anything: the vendor is
-	// still gated by the kill-switch rung, the DPA flag, the key and the spend cap above. Errors here never
-	// echo the value (a mistaken KEY_ENV value could be the key itself; a BASE_URL may carry credentials).
-	if v := getenv("TM_EXTERNAL_ZEROBOUNCE_TIMEOUT_MS"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < ZeroBounceTimeoutMinMS || n > ZeroBounceTimeoutMaxMS {
-			return c, fmt.Errorf("config: invalid TM_EXTERNAL_ZEROBOUNCE_TIMEOUT_MS (must be an integer in %d..%d)", ZeroBounceTimeoutMinMS, ZeroBounceTimeoutMaxMS)
-		}
-		c.Dials.ExternalZeroBounceTimeoutMS = n
-	}
-	if v := getenv("TM_EXTERNAL_ZEROBOUNCE_KEY_ENV"); v != "" {
-		c.ExternalZeroBounceKeyEnv = v // validated (name shape, TM_ prefix) in Validate below
-	}
-	if v := getenv("TM_EXTERNAL_ZEROBOUNCE_BASE_URL"); v != "" {
-		c.ExternalZeroBounceBaseURL = v // validated (https; loopback http only under development/test) in Validate below
-	}
-
-	// Phase-7 flywheel live-path opt-ins (default FALSE — the fresh-system invariant / "enabling is
-	// explicit"). Only the exact string "true" turns each on. The gate short-circuits verdicts to
-	// invalid/historical_bounce; the calibrated read overrides the P1 baseline with an APPROVED version.
-	if getenv("TM_FLYWHEEL_GATE_ENABLED") == "true" {
-		c.FlywheelGateEnabled = true
-	}
-	if getenv("TM_FLYWHEEL_CALIBRATION_ENABLED") == "true" {
-		c.FlywheelCalibrationEnabled = true
+		c.Dials.CancelSweepBudgetMS = n
 	}
 
 	return c, c.Validate()
@@ -990,6 +850,19 @@ func (c Config) Validate() error {
 	}
 	if c.Dials.RawPartitionMaintainIntervalSeconds < 1 {
 		return fmt.Errorf("config: raw_partition_maintain_interval_seconds (%d) must be >= 1", c.Dials.RawPartitionMaintainIntervalSeconds)
+	}
+	// ADR-0025: checked here as well as in Load, so a Config built any other way cannot carry a budget the cancel sweep cannot use (0 would be a call that
+	// answers before it has swept anything it could have, and an unbounded one would outlast every caller's timeout).
+	if ms := c.Dials.CancelSweepBudgetMS; ms < CancelSweepBudgetMinMS || ms > CancelSweepBudgetMaxMS {
+		return fmt.Errorf("config: cancel_sweep_budget_ms (%d) must be in %d..%d", ms, CancelSweepBudgetMinMS, CancelSweepBudgetMaxMS)
+	}
+	// ADR-0026: the operator API's two dials. Zero means the default (a Config built by hand still validates); a negative or oversized value would make the API's
+	// guard rail or its rate limit meaningless.
+	if v := c.Dials.WarmupCapCeiling; v < 0 || v > MaxWarmupCapCeiling {
+		return fmt.Errorf("config: warmup_cap_ceiling (%d) must be in 1..%d", v, MaxWarmupCapCeiling)
+	}
+	if v := c.Dials.OperatorRatePerMinute; v < 0 || v > MaxOperatorRatePerMinute {
+		return fmt.Errorf("config: operator_rate_per_minute (%d) must be in 1..%d", v, MaxOperatorRatePerMinute)
 	}
 	if c.Dials.RecommendationSend < c.Dials.RecommendationReview {
 		return fmt.Errorf("config: recommendation.send (%d) must be >= review (%d)",

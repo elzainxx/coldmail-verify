@@ -3,6 +3,7 @@ package health
 import (
 	"context"
 	"log"
+	"sync/atomic"
 	"time"
 
 	"github.com/coldmail-verify/control-plane/internal/audit"
@@ -53,6 +54,8 @@ type Deps struct {
 	Status    StatusStore          // apply transitions
 	Now       func() time.Time     // deterministic in tests
 	Log       func(string, ...any) // structured log sink (defaults to log.Printf); alerts + transitions
+	// CanaryCap, when set, is read at every recovery instead of the cap given to NewWatcher: the operator API reloads TM_CANARY_WARMUP_CAP without a restart (ADR-0026). nil = the static cap.
+	CanaryCap func() int
 }
 
 // Watcher is the control loop. It holds the ephemeral per-node counters the pure evaluator needs
@@ -72,6 +75,10 @@ type Watcher struct {
 	// systemic drain (which never shows ≥2 tripped in one cycle) still trips the fleet brake. Decays
 	// each cycle so a long-ago quarantine doesn't brake forever.
 	blockQuarMemory map[string]int
+
+	// wake asks the loop for a pass now (the operator API's re-audit, ADR-0026); looping is true while Run is on its ticker, so a request is never accepted when nothing would honour it.
+	wake    chan struct{}
+	looping atomic.Bool
 }
 
 // cascadeMemoryCycles is how many watcher cycles a block-quarantine stays "recent" for the cascade
@@ -101,6 +108,7 @@ func NewWatcher(deps Deps, params Params, blockWindow time.Duration, canaryCap i
 		liveMisses:      map[string]int{},
 		greenStreaks:    map[string]int{},
 		blockQuarMemory: map[string]int{},
+		wake:            make(chan struct{}, 1),
 	}
 }
 
@@ -252,7 +260,7 @@ func (w *Watcher) Tick(ctx context.Context, pool []WatchedNode) Result {
 			}
 			if a.ResetWarmup {
 				// §5.4/PM3: a recovered node re-warms from a low start — reset the durable counter.
-				if err := w.deps.Status.ResetWarmup(ctx, a.NodeID, warmupWindow(now), w.canaryCap); err != nil {
+				if err := w.deps.Status.ResetWarmup(ctx, a.NodeID, warmupWindow(now), w.currentCanaryCap()); err != nil {
 					w.deps.Log("health: node=%s warmup reset failed: %v", a.NodeID, err)
 				}
 			}
@@ -309,12 +317,38 @@ func (w *Watcher) Run(ctx context.Context, pool []WatchedNode, cadence time.Dura
 	}
 	t := time.NewTicker(cadence)
 	defer t.Stop()
+	w.looping.Store(true)
+	defer w.looping.Store(false)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 			w.Tick(ctx, pool)
+		case <-w.wake:
+			// An operator asked for an audit now (ADR-0026). The same Tick as every other: it audits the whole pool and applies the same decisions, only earlier.
+			w.Tick(ctx, pool)
 		}
 	}
+}
+
+// Looping reports whether Run is on its ticker, i.e. whether a Wake will be honoured.
+func (w *Watcher) Looping() bool { return w.looping.Load() }
+
+// Wake asks Run for a pass now. It never blocks and never queues more than one request: a second Wake before the pass starts is the same pass.
+func (w *Watcher) Wake() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+// currentCanaryCap is the cap a recovered node is re-warmed from: the live one when an accessor is wired, else the one NewWatcher was given.
+func (w *Watcher) currentCanaryCap() int {
+	if w.deps.CanaryCap != nil {
+		if c := w.deps.CanaryCap(); c > 0 {
+			return c
+		}
+	}
+	return w.canaryCap
 }

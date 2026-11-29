@@ -105,12 +105,28 @@ Per PROJECT_RULES.md §7, every change runs (see [`../.github/workflows/ci.yml`]
    `internal/store/verify_runtime_test.go` drives the real store over a real `verify_app` LOGIN, each with a paired control.
    They are not build-tagged and run whenever `TM_TEST_DATABASE_URL` is set. Roles are cluster-wide, so `testpg` holds one
    `pg_advisory_lock` while migrations run and any test that reads or changes role state takes it too.
+   The **operator API** (ADR-0026, [`operator-api.md`](operator-api.md)) is tested in layers, each with its paired control: `internal/config/dials_test.go` (the registry: the environment
+   read and an override share ONE parser for every reloadable dial; every environment variable the code reads is in the registry; atomic snapshots; the vendor-rung and warm-up rules),
+   `internal/operator` (the real handlers on the real front door over the in-memory node store: authentication in both directions, fail closed, each action changes only what it says,
+   every refusal writes nothing, idempotent replay and a race on one key, the 26 reloadable dials set and cleared live, every restart-only dial refused, rate limits, logs that never carry a key,
+   and `docs_test.go`, which holds `operator-api.md` to the served routes, the dial tables and the error codes in both directions), `internal/store/operator_contract_test.go` (ONE suite
+   run against the in-memory store and, on the runner, against Postgres), `internal/store/operator_pg_test.go` (as the real `verify_app` login: the audit table is append-only by privilege
+   AND by trigger with a control that switches the trigger off, the change and its audit row are one transaction, contention PROVED in `pg_stat_activity`, the exact grants),
+   `internal/migrate/migrate_0021_test.go`, and the consumers' own tests (`internal/queue`, `internal/orchestrator`, `internal/router`, `internal/health`, `internal/api/live_config_test.go`,
+   `cmd/control-plane/live_wiring_test.go`: the panic-switch arc: pause, the items in flight finish once, nothing new is leased, resume, the rest drains once). Not checked here: the
+   platform's own client of this API, and anything about the operator key beyond what is stated in `security-posture.md`.
    `internal/migrate` and `cmd/migrate` (the migration runner, FW-3) pin the tracker: a fresh install, the full chain twice
    (a no-op), upgrades from `0015` / `0016` / `0017` that must end with the same catalog fingerprint as a fresh install (with a
    paired control that the fingerprint changes and names the object), `0001`–`0016` never executed on a database that already ran
    `0016`, refusals that leave the database unchanged, two runners at once, a failing file, and the checksums of `0001`–`0018`.
    A database left at `0015` is created and finished inside one hold of the migration lock, because it still depends on the
-   cluster-wide role `cp_runtime` that other packages assert is gone (`testpg.ScratchUnderLock`). There is no per-package test
+   cluster-wide role `cp_runtime` that other packages assert is gone (`testpg.ScratchUnderLock`).
+   `internal/api/cancel_bulk_pg_test.go` (ADR-0025) holds the cancel of a **100,000-row job** over real Postgres through the HTTP
+   handler with the platform's 15 s request timeout: at natural speed (bounds: one call under 12 s, convergence under 60 s, every
+   results page under 3 s, every duration logged), on a stack made slow on purpose by a trigger that exists only in the test's
+   scratch database (a call cut off mid-sweep keeps its chunks), and its paired control (the pre-0025 single-statement sweep under the
+   same slowness and a deadline keeps nothing). They take about a minute in all, and the execution gate below runs the suite a second
+   time. There is no per-package test
    count to register: `check-test-execution.sh` derives every package's roster from `go test -list` and fails on any skip
 2. **every declared test actually EXECUTED** — a skip is a shortfall, not a pass; two-tiered so the
    PENDING GAP harness below stays legal and everything else must run

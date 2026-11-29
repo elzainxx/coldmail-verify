@@ -13,18 +13,18 @@ Regenerate on any manifest change; CI verifies this file is up to date
 
 | bucket | count |
 |---|---|
-| secrets | 11 |
+| secrets | 12 |
 | feature-flags | 151 |
-| dials | 130 |
+| dials | 133 |
 | other/uncategorized | 2 |
-| **total knobs** | **294** |
+| **total knobs** | **298** |
 
 > One-way doors are **not** dials: the frozen contracts (response shape, LOG, hashing,
 > vocabulary, never-fork) live in code (`control-plane/internal/{vocab,hash,verdict,store,router}`),
 > not in this toggle list. A dial that *feeds* a door (e.g. a `confidence` number vs. the
 > `confidence` int-0–100 *type*) is a dial; the type it feeds is frozen.
 
-## Secrets (11)
+## Secrets (12)
 
 | knob | default / state | source |
 |---|---|---|
@@ -39,6 +39,7 @@ Regenerate on any manifest change; CI verifies this file is up to date
 | node token (brain→box) | no rotation *cadence*; revoke-vs-drain ordering at queue scale unspecified (security F-1) | no rotation *cadence*; revoke-vs-drain ordering at queue scale unspecified (security F-1) |
 | vendor API key (P6) | no rotation story; leak = budget-DoS + billed enumeration oracle (security F-6) | no rotation story; leak = budget-DoS + billed enumeration oracle (security F-6) |
 | front-door bearer token | no per-caller scoping/rotation brain-side; guards bulk-PII endpoint by P5 (security F-20) | no per-caller scoping/rotation brain-side; guards bulk-PII endpoint by P5 (security F-20) |
+| TM_OPERATOR_KEY_HASHES | unset (the operator API does not exist) | ADR-0026 |
 
 ## Feature-flags (151)
 
@@ -196,7 +197,7 @@ Regenerate on any manifest change; CI verifies this file is up to date
 | TM_FLYWHEEL_GATE_ENABLED | `false` (OFF — fresh-system invariant) | P7 §4.6, DR-2 |
 | TM_FLYWHEEL_CALIBRATION_ENABLED | `false` (OFF — P1 baseline stands) | P7 §5.4, DR-2 |
 
-## Dials (130)
+## Dials (133)
 
 | knob | default / state | source |
 |---|---|---|
@@ -330,6 +331,9 @@ Regenerate on any manifest change; CI verifies this file is up to date
 | TM_RECAL_CADENCE_SECONDS | 86400 (daily rollup, OQ-P7-7) | P7 §5, OQ-P7-7 |
 | TM_RAW_PARTITION_MONTHS_AHEAD | 3 (range 1..120; 0 and >120 rejected at startup) | ADR-0017 |
 | TM_RAW_PARTITION_MAINTAIN_INTERVAL_SECONDS | 21600 (6h; must be ≥ 1) | ADR-0017 |
+| TM_CANCEL_SWEEP_BUDGET_MS | 8000 (range 100..30000; anything else rejected at startup) | ADR-0025 |
+| TM_OPERATOR_RATE_PER_MINUTE | 120 (1..6000) | ADR-0026 |
+| TM_WARMUP_CAP_CEILING | 5000 (1..1000000) | ADR-0026 |
 
 ## Other / uncategorized (2)
 

@@ -192,6 +192,10 @@ SELECT ordinal, COALESCE(item_id, '') FROM verify.job_rows WHERE job_id = $1 AND
 // and carries its verdict), and CANCELLED when its work item is `cancelled` (0020: the listing serves it with no verdict): that is what makes the totals
 // equal the listing's rows row by row, and the two are disjoint by construction (a work item has one status). The owner predicate is
 // `owner_user_id = $2` on the job, as in every other read; a job that is not the caller's yields no row at all.
+//
+// The last column (JobSnapshot.Unswept, ADR-0025) is, for a CANCELLED job only, how many of its work items are still ready or waiting_retry: the rows its
+// cancel has not yet swept. It is computed only when the job is cancelled (a CASE, so the status poll of every other job pays nothing for it), from the
+// same snapshot as the rest.
 const statusSnapshotSQL = `
 WITH j AS (
   SELECT id::text AS id, policy_key, policy_version, status, total_count, settled_count, submitted_at,
@@ -218,7 +222,10 @@ SELECT j.id, j.policy_key, j.policy_version, j.status, j.total_count, j.settled_
        (SELECT count(*) FROM r WHERE settled AND vstatus = $3)::int,
        (SELECT count(*) FROM r WHERE settled AND vstatus = $4)::int,
        (SELECT count(*) FROM r WHERE settled AND vstatus = $5)::int,
-       (SELECT count(*) FROM r WHERE settled AND vstatus = $6)::int
+       (SELECT count(*) FROM r WHERE settled AND vstatus = $6)::int,
+       (CASE WHEN j.cancelled_at > 'epoch'::timestamptz
+             THEN (SELECT count(*) FROM verify.work_items WHERE job_id = $1 AND status IN ('ready','waiting_retry'))
+             ELSE 0 END)::int
 FROM j`
 
 // statusOrder is the order of the four verdict statuses in the statement above ($3..$6).
@@ -235,7 +242,8 @@ func (p *PG) JobStatusSnapshot(ctx context.Context, jobID, ownerUserID string) (
 		&completed, &s.Job.CallerRef, &s.Job.OwnerUserID, &cancelled,
 		&s.Complete,
 		&s.Totals.Submitted, &s.Totals.Settled, &s.Totals.Duplicates, &s.Totals.Malformed, &s.Totals.Cancelled,
-		&byStatus[0], &byStatus[1], &byStatus[2], &byStatus[3])
+		&byStatus[0], &byStatus[1], &byStatus[2], &byStatus[3],
+		&s.Unswept)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return JobSnapshot{}, false, nil // no such job, or not yours: indistinguishable by design
 	}

@@ -57,12 +57,55 @@ func (m *MemStore) CancelJob(_ context.Context, jobID, ownerUserID string) (voca
 		m.jobs[jobID] = j
 		outcome = vocab.CancelCancelled
 	}
+	swept := 0
 	for id, w := range m.workItems {
+		if m.cancelLimit > 0 && swept >= m.cancelLimit {
+			break // the bounded sweep (ADR-0025): the rest is left for the next call or for SweepCancelledJobs
+		}
 		if w.JobID == jobID && (w.Status == "ready" || w.Status == "waiting_retry") {
 			m.workItems[id] = cancelItemLocked(w, m.now().UTC())
+			swept++
 		}
 	}
 	return outcome, true, nil
+}
+
+// SetCancelSweepLimit makes every later CancelJob call sweep at most n unclaimed items (n <= 0: all of them, the default). It is the in-memory form of
+// Postgres's bounded sweep (PG.SetCancelSweep), so the same suite can hold both stores to "a call may leave rows, and the next call or the maintenance sweep
+// takes them". The jobs that are left cancelled, with unclaimed rows, are exactly the state the claim's job-level exclusion exists for.
+func (m *MemStore) SetCancelSweepLimit(n int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if n < 0 {
+		n = 0
+	}
+	m.cancelLimit = n
+}
+
+// SweepCancelledJobs: see CancelSweeper. Moves every unclaimed item of every cancelled job to `cancelled` (the limit of SetCancelSweepLimit does not apply:
+// this is the maintenance step that finishes what a bounded call left) and returns how many.
+func (m *MemStore) SweepCancelledJobs(_ context.Context, _ time.Duration) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	swept := 0
+	for id, w := range m.workItems {
+		if (w.Status == "ready" || w.Status == "waiting_retry") && m.jobCancelledLocked(w.JobID) {
+			m.workItems[id] = cancelItemLocked(w, m.now().UTC())
+			swept++
+		}
+	}
+	return swept, nil
+}
+
+// unsweptLocked counts the unclaimed (ready, waiting_retry) items of a job: JobSnapshot.Unswept for a cancelled job. m.mu must be held.
+func (m *MemStore) unsweptLocked(jobID string) int {
+	n := 0
+	for _, w := range m.workItems {
+		if w.JobID == jobID && (w.Status == "ready" || w.Status == "waiting_retry") {
+			n++
+		}
+	}
+	return n
 }
 
 // ReleaseCancelledWorkItem: see Store.ReleaseCancelledWorkItem.

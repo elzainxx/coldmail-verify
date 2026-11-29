@@ -18,6 +18,7 @@ name: ci
 #   Docs/test-strategy.md                                scripts/check-test-enumeration.sh rule 7 (gate list documented)
 #   Docs/api-contract.md                                 internal/api routes_contract_test.go
 #   Docs/operator-runbook.md                             cmd/control-plane main_queue_readiness_test.go
+#   Docs/operator-api.md                                 internal/operator docs_test.go (routes, dials, error codes; not in either ignore list, deliberately)
 #   Docs/vendor-zerobounce.md                            internal/external zerobounce_map_test.go
 #   Docs/failure-origin.md                               internal/failureorigin failureorigin_test.go
 #   Docs/adr/ADR-0003-*.md                               verifier-node/truemail-rack/bin/assert-gem-unmodified.sh

@@ -34,6 +34,7 @@ by `Secrets.String()`. **No secret may reach a log line** ([ADR-0016](adr/ADR-00
 | Queue at-rest key (AES-256-GCM, ≠ pepper) | `TM_QUEUE_ADDR_KEY` (+ `TM_QUEUE_ADDR_KEY_PREV` during rotation) | in-flight, not-yet-settled work becomes undecryptable; re-enqueue | the queue's transient plaintext is readable |
 | Front-door legacy bearer | `TM_FRONTDOOR_TOKEN` | sync callers on the legacy path 401 | anyone can call sync `/v1/verify` |
 | Per-caller API keys | stored **hashed** in `api_callers` (`key_sha256`) | issue a new key | rotate: windows overlap, then expire |
+| Operator keys (the operator API) | only their SHA-256 hashes, in `TM_OPERATOR_KEY_HASHES` (comma separated; two = a rotation); the module never holds a key | issue a new key and list its hash | whoever holds a listed key can drain and quarantine nodes and change the reloadable dials; rotate by listing the new hash, moving the platform, removing the old |
 | Node tokens (per node) | `TM_NODE_TOKENS` (`nodeid=token,…`); the node's `ACCESS_TOKENS` | the brain cannot call that node | that node's wrapper is callable |
 | Vendor key (ZeroBounce) | the environment variable named by `TM_EXTERNAL_ZEROBOUNCE_KEY_ENV` (default `ZEROBOUNCE_API_KEY`); `TM_VENDOR_KEYS` is no longer read for the vendor | the fallback stays off | spend and egress at the vendor |
 | Database DSN | `TM_DATABASE_URL` | the process is not ready | full data access |
@@ -94,9 +95,16 @@ memory, so host hardening and core-dump suppression are part of custody. The que
   **fail-closed** — with no authenticated client it pulls nothing, never unauthenticated data. The
   recommend-only default of the calibration mutators is a mitigation, not a substitute
   ([ADR-0001](adr/ADR-0001-outcome-feed-authentication.md), ADR-0013).
-- **Operator actions** (pull a kill-switch rung, promote a mutator) are *not yet*
-  per-actor audited: that is DR-3 ([`future-work.md`](future-work.md) FW-1). Until it is built they are
-  config/env changes and `verify_admin` writes, attributable only by the host's own access logs.
+- **The operator API** ([`operator-api.md`](operator-api.md), [ADR-0026](adr/ADR-0026-operator-api.md)): a bearer operator key whose SHA-256 is in `TM_OPERATOR_KEY_HASHES`,
+  compared in constant time against every listed hash; a credential **distinct** from every caller key and from the front-door token (neither opens the other's surface, and a
+  hash equal to the front-door token's stops the process at start). **Fail closed:** with no key or no database the whole `/v1/admin/` subtree does not exist (the ordinary 404,
+  no development exception). Rate limited (a live dial for authenticated requests, a fixed bucket for failed ones), bodies capped at 64 KiB, every answer `no-store`. Every
+  change is written to the append-only `verify.operator_audit` in the same transaction as the change (privilege AND `ENABLE ALWAYS` triggers), with who it was asserted to be
+  for (`requested_by`, `requested_by_id`: recorded, not verified: the platform's audit is the record of which human acted), why, which request and which key. Nothing secret is
+  ever returned or audited (a credential is a restart-only, never-shown dial). Not built: per-key scopes (any valid key may do anything the subtree does, as in modules 2 and 3).
+- **Operator actions through the shell** (pull a kill-switch rung by editing the environment, promote a mutator) are still *not* per-actor audited: that is DR-3
+  ([`future-work.md`](future-work.md) FW-1). The operator API covers the node actions and the reloadable dials, with the audit above; the rest are config/env changes and
+  `verify_admin` writes, attributable only by the host's own access logs.
 
 ## 5. The verifier node
 

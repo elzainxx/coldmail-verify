@@ -130,6 +130,14 @@ type NodeHealth struct {
 	// PromotedByAuditID is the node_audits row that promoted the node provisioning -> active since its last registration (0019, owner ruling
 	// OD-4); "" when it has not been promoted since (RegisterNode clears it).
 	PromotedByAuditID string
+
+	// What an operator did through the operator API (0021, ADR-0026). All three are false/0 on a node nobody acted on, so a NodeHealth built by a test or by an older code
+	// path behaves exactly as before: the router refuses a Drained node and an OperatorQuarantined one (a hold that is independent of Status, which only the health watcher
+	// writes), and the orchestrator meters a node with a WarmupCapOverride by that cap instead of the global one.
+	Drained             bool      // verify.nodes.enabled = false: the operator on/off switch; the node is given no new check
+	OperatorQuarantined bool      // verify.node_operator_state.quarantine_hold
+	WarmupCapOverride   int       // verify.node_operator_state.warmup_cap_override; 0 = none (follow the global dial)
+	AuditRequestedAt    time.Time // the last operator re-audit request; zero = none
 }
 
 // WarmupDecision is the outcome of reserving one :smtp slot against the ascending cap (P3 §5.2).
@@ -386,6 +394,10 @@ type JobSnapshot struct {
 	Job      JobRow
 	Complete bool
 	Totals   JobTotals
+	// Unswept is, for a CANCELLED job, how many of its work items are still `ready` or `waiting_retry` at the moment of the read: the rows the cancel has not
+	// yet moved to `cancelled` (the sweep is bounded per call, ADR-0025). Items in flight are NOT counted (they finish and settle). It is 0 for a job that was
+	// never cancelled, and 0 once every unclaimed row is swept. Read in the same snapshot as everything else in the struct.
+	Unswept int
 }
 
 // MaxItemIDBytes is the longest caller-supplied item_id (A1). The API enforces it before anything is stored;
@@ -891,19 +903,25 @@ type Store interface {
 	// leaked full verification results (PII) under D1.
 	ListJobResults(ctx context.Context, jobID, ownerUserID, cursor string, limit int) (results []WorkItemResult, nextCursor string, err error)
 
-	// CancelJob cancels a bulk job on behalf of its owner (0020, POST /v1/jobs/{id}/cancel), in ONE transaction, SCOPED TO ITS OWNER exactly like GetJob
+	// CancelJob cancels a bulk job on behalf of its owner (0020, POST /v1/jobs/{id}/cancel), SCOPED TO ITS OWNER exactly like GetJob
 	// (known=false covers both "no such job" and "not yours"; the handler answers both with the same 404). It is IDEMPOTENT: a repeat never errors.
 	//
-	//   - the job is already cancelled -> vocab.CancelAlreadyCancelled; nothing changes (the sweep below is repeated, a no-op in every reachable state);
+	//   - the job is already cancelled -> vocab.CancelAlreadyCancelled; nothing changes except that the sweep below is run again;
 	//   - every row of the job is already final (NOT EXISTS a non-terminal work item) -> vocab.CancelAlreadyComplete; NOTHING is written, the job is
 	//     not marked cancelled;
-	//   - otherwise -> vocab.CancelCancelled: jobs.cancelled_at is set and every work item of the job that is ready or waiting_retry (not yet claimed:
-	//     not leased, not being probed) becomes `cancelled` (terminal, free: no verdict, no LOG row, plaintext purged, lease cleared). Items already
-	//     leased or in flight are NOT touched: they finish and settle as they always did (the drainer's gate, ReleaseCancelledWorkItem, stops a
-	//     leased item whose probe has not begun).
+	//   - otherwise -> vocab.CancelCancelled: jobs.cancelled_at is set (a transaction of its own, committed FIRST) and then the work items of the job
+	//     that are ready or waiting_retry (not yet claimed: not leased, not being probed) become `cancelled` (terminal, free: no verdict, no LOG row,
+	//     plaintext purged, lease cleared). Items already leased or in flight are NOT touched: they finish and settle as they always did (the drainer's
+	//     gate, ReleaseCancelledWorkItem, stops a leased item whose probe has not begun).
 	//
-	// The job row is locked exclusively for the transaction; every transition that could return an item to the queue (a requeue, a lease reclaim)
-	// reads cancelled_at under a share lock on the same row, so none can slip past a cancel.
+	// THE SWEEP IS BOUNDED (ADR-0025). Moving 100,000 rows in one statement took longer than a caller waits, and a request cut off mid-statement rolls the
+	// whole statement back, so the next attempt started again from nothing. The sweep therefore runs in chunks, each its own short transaction, until none
+	// is left to take or the call's time budget (TM_CANCEL_SWEEP_BUDGET_MS) is spent; the rows a call leaves are reported by JobStatusSnapshot (Unswept)
+	// and swept by the next call and by SweepCancelledJobs (CancelSweeper). Nothing can claim them meanwhile: cancelled_at is already committed, and the
+	// claim excludes the items of a cancelled job in its own statement. A call that returns with Unswept > 0 is NOT an error and does not change the outcome.
+	//
+	// The job row is locked exclusively for the short first transaction only; every transition that could return an item to the queue (a requeue, a
+	// lease reclaim) reads cancelled_at under a share lock on the same row, so none can slip past a cancel (postgres_cancel.go has the protocol).
 	CancelJob(ctx context.Context, jobID, ownerUserID string) (outcome vocab.CancelOutcome, known bool, err error)
 
 	// ── Phase 5 (§7.5 / PN-13) — per-caller front-door auth ──

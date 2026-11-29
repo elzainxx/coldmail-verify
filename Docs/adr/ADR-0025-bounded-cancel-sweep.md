@@ -1,0 +1,130 @@
+# ADR-0025 — The cancel sweep is bounded: `cancelled_at` first, then the unclaimed rows in chunks (`remaining`, `TM_CANCEL_SWEEP_BUDGET_MS`)
+
+- **Status:** ACCEPTED (2026-11-29) — Phase 8 chunk A1, on a finding of the platform.
+- **Kind:** additive behaviour change and one additive response key. **No door is reopened.** Door 1 gains one key (`remaining`) on the cancel answer and nothing else;
+  Door 2 (the LOG) is not touched; Door 3 is unchanged (a swept row's plaintext is still purged in the statement that cancels it); Door 4 gains no word; Door 5 is untouched.
+  No migration: no table, column, index, grant or constraint changes.
+- **Deciders:** the Phase 8 lead.
+- **Amends:** [ADR-0023](ADR-0023-cancel-a-bulk-job-and-vendor-reachability.md) (the cancel is no longer one transaction; every guarantee that ADR states is kept, see "What does not change").
+- **Governs:** `control-plane/internal/store` (`postgres_cancel.go`: `CancelJob`, `markCancelled`, `sweepJob`, `SweepCancelledJobs`, `SetCancelSweep`; `cancel_maintenance.go`;
+  `mem_cancel.go`; `JobSnapshot.Unswept` and `statusSnapshotSQL`) · `internal/api` (`handleJobCancel`, `describe.go`) · `internal/config` (`TM_CANCEL_SWEEP_BUDGET_MS`) ·
+  `cmd/control-plane` (`startCancelSweepMaintenance`).
+
+---
+
+## Context
+
+The platform cancels a verification job by calling `POST /v1/jobs/{id}/cancel` at **every engine tick until the job is complete**, and gives every attempt 15 seconds
+(`PLATFORM_MODULE_TIMEOUT_MS`, default 15000); when the time is up it abandons the request. On the real stack a cancel of a job of 10,240 rows worked, and a cancel
+of a job of 50,000 or 100,000 rows stayed "cancelling" for 15 minutes with no result recorded.
+
+### What the code proves, and what only a runner can show
+
+**The code proves the shape of the failure.** Before this ADR, `CancelJob` opened one transaction, locked the job row, set `jobs.cancelled_at`, and moved **every**
+`ready` / `waiting_retry` work item of the job with **one** `UPDATE`, inside that transaction, inside the request. Nothing on the server side ends a request (the
+control plane's `http.Server` sets only `ReadHeaderTimeout`; there is no `WriteTimeout`, no handler timeout and no per-request deadline in `internal/api`), so the only
+thing that ends a sweep that is too slow is the **caller giving up**: Go cancels the request context when the caller's connection closes, pgx cancels the running
+statement, and the transaction **rolls back — `cancelled_at` included**. The next tick then starts the same sweep again from nothing. A sweep that needs longer than the
+caller waits therefore never lands, however many times it is retried: a livelock, not a slowdown. The cost of the sweep grows with the size of the job (every row is an
+update that is not "hot" — `status` is an indexed column — so it writes a new heap tuple and a new entry in each of the three indexes that cover the row: the primary key,
+`uq_work_items_job_idem` and `idx_work_items_job_status` — plus the write-ahead log), and there is no trigger on `verify.work_items` and no partitioning of it, so the
+cost is the plain one.
+
+**Only a runner can show the number.** Why 10,240 rows fit inside 15 seconds on the real stack and 50,000 do not is a statement about that stack's disk, cache and
+contention with the drainer, and none of it can be run here (no database on the machine that wrote this). Nothing below depends on that number: the fix does not make
+the sweep faster, it makes **no amount of slowness able to erase progress**. The CI runner's own figures are logged by the new tests (below), which is the first real
+measurement.
+
+Also read for this finding, and found sound: the results listing is a keyset walk on the primary key `(job_id, ordinal)` (the cursor is an ordinal, not an offset), so a
+page costs the same wherever it is in the job; the claim (`DequeueReady`) uses `SKIP LOCKED` and does not queue behind a sweep. One read is linear in the size of the job
+and was **not changed**: `GET /v1/jobs/{id}` counts the job's rows (`job_rows` joined to `work_items`) on every call, so its cost grows with the job; the new test logs
+its duration for a 100,000-row job.
+
+## Decision
+
+1. **`cancelled_at` is committed first, in a short transaction of its own.** The job row is locked `FOR UPDATE`, `cancelled_at` is read and, for the first cancel of an
+   unfinished job, set; the transaction commits and the lock is released. The outcome (`cancelled` / `already_cancelled` / `already_complete`) is decided here exactly as
+   before. A **repeat** does not even take the lock (`cancelled_at` is written once and never cleared, so a plain read says "already cancelled").
+2. **Then the unclaimed rows are swept in chunks**, each chunk **one statement and so its own transaction**: `UPDATE verify.work_items SET status = 'cancelled', … WHERE id IN
+   (SELECT … WHERE job_id = $1 AND status IN ('ready','waiting_retry') FOR UPDATE OF w SKIP LOCKED LIMIT n) AND status IN ('ready','waiting_retry')`. It has the shape of the
+   claim itself, takes **no lock on the job row**, and never queues behind the drainer (`SKIP LOCKED`). The chunk is **5,000 rows** (a constant, `DefaultCancelSweepChunk`: it
+   bounds one statement's footprint, it is not an operator dial). A call **always runs at least one chunk** and keeps going while the next chunk is expected to fit in the
+   time budget (judged from the duration of the last chunk), so every call makes progress and answers within the budget plus the error of that estimate.
+3. **The time budget is a dial: `TM_CANCEL_SWEEP_BUDGET_MS`, default 8000, accepted 100..30000.** It is deliberately below the platform's 15 s per attempt. It is also the
+   budget of one maintenance pass. It is read at start (`SetCancelSweep`), not reloaded.
+4. **A call that runs out of budget is not an error.** It answers `200` with the same `cancel_outcome` it would have given, and a new additive key **`remaining`**: the number
+   of the job's work items still `ready` or `waiting_retry` (the rows the sweep has not reached). Items in flight are not counted: they finish and settle as always.
+   `remaining` counts **work items** (one per distinct address; the rows of a repeated address share one), is read in the same snapshot as the rest of the body
+   (`JobSnapshot.Unswept`, computed only for a cancelled job), appears on the cancel answer **only** (the status route is unchanged), and is `0` on `already_complete`.
+5. **Convergence has two roads.** (a) The platform's own repeat of the call (it repeats it at every tick until `complete`): each repeat answers `already_cancelled` and sweeps
+   another budget's worth. (b) A **maintenance loop** (`RunCancelSweepMaintenance`, started in `buildAPI` beside the partition loop): at start-up and then every 2 s after a pass
+   that moved rows and every 30 s after one that moved none, it finds cancelled jobs that still hold unclaimed rows (oldest cancel first, 20 jobs a pass) and sweeps them, so a
+   job converges even when nobody repeats the call, and a process that restarted between the commit of `cancelled_at` and the end of the sweep finishes it on boot. The cadences are
+   constants of the store package, not dials (a pass on an idle system is one cheap query). It does **not** stop at kill-switch Rung 4: the cancel route is not stopped there
+   either, and the loop only completes what that route started.
+
+## What does not change (every guarantee of ADR-0023)
+
+- **The job row is the one serialisation point.** The cancel still takes it exclusively before it reads `cancelled_at` and holds it until `cancelled_at` is committed; a
+  requeue or a lease reclaim still takes it shared, after moving its item, before reading `cancelled_at`, in a statement that starts after the lock was granted. Whichever of
+  the two comes first, the item ends `cancelled`: if the cancel committed first the requeue/reclaim sees it and folds the item into `cancelled`; if the requeue/reclaim committed
+  first the cancel waits for it, and the sweep (whose statements all start after the commit) takes the returned item. The full argument is the header of `postgres_cancel.go`.
+- **Nothing is claimed after the commit.** `cancelled_at` is committed before the first chunk, and the claim excludes the items of a cancelled job in its own statement. A claim
+  whose statement began before the commit may still lease an item (as before, whatever the sweep): it is then "in flight" and the drainer's gate stops it before a probe.
+  Rows left by a bounded call are therefore **unclaimable, not merely waiting**: a half-swept job cannot start a probe.
+- **An in-flight item finishes and settles; nothing is ever double-settled.** No sweep statement matches `in_flight`; the settle needs the lease; the requeue and reclaim folds are
+  untouched.
+- **A cancelled row is terminal and free** (no verdict, no LOG row, plaintext purged in the statement that cancels it, lease cleared, `last_reason = cancelled_by_caller`).
+- **The contract of the platform.** Three outcomes (`cancelled`, `already_cancelled`, `already_complete`), idempotent, `200` with the job's status from one consistent read taken
+  after the cancel, the same `404` for a foreign job as for an absent one, `400` for a non-UUID id. `complete` becomes `true` when every row is final, so a job whose sweep is
+  unfinished is **not complete** (its unclaimed rows are non-terminal): the platform's "repeat until complete" is exactly the right loop. The arithmetic
+  `submitted = settled + cancelled + pending` holds in every answer, including the half-swept ones.
+
+## Alternatives considered
+
+- **Raise the platform's timeout.** The module does not own the caller's timeout, and any finite timeout is beaten by a large enough job; the livelock is in the module.
+- **Run the sweep only in the background and answer at once.** Rejected: the caller would never learn when its rows are gone except by polling, a cancel of a small job
+  would no longer be final when it answers (every existing test and the contract say it is), and a crash would still need the repeat road. Bounded-in-the-call plus background keeps the
+  fast, final answer for the common case and gives the large case two roads.
+- **Make a cancelled job's unclaimed rows count as cancelled without rewriting them** (derive the status on read). Rejected: it changes every reader (claim, listing, status
+  snapshot, completion) and it moves the DR-4 plaintext purge out of the statement that cancels the item.
+- **Make the per-row work cheaper** (drop an index, or make the update hot). Rejected here: it needs a migration that changes the queue's indexes, for a gain nobody can state without
+  the real stack's numbers; the bounded sweep does not need it.
+- **Hold the job row lock during the whole sweep.** Rejected: it would bring back the long exclusive lock the settle path (which updates the job row for every settled item) would queue behind.
+
+## Consequences
+
+- A cancel of a large job answers within `TM_CANCEL_SWEEP_BUDGET_MS` plus one chunk, whatever the job's size, and a cancel that is cut off keeps the chunks it finished. A job of
+  100,000 rows becomes terminal in as many calls as its budget needs; a caller that repeats at each tick, or the maintenance loop, does the rest.
+- A caller that reads only `cancel_outcome` and `complete`, as the platform does, needs no change. A caller that wants to stop repeating early may read `remaining`.
+- The status read of a cancelled, half-swept job says `cancel_requested: true`, `complete: false` and `pending > 0` (the unswept rows are pending); `GET /v1/jobs/{id}/results`
+  serves the rows that have an outcome, as always, so a listing taken before `complete` is partial exactly as it is for a running job.
+- While a cancelled job still holds unswept rows, every claim statement of the drainer evaluates the "job is cancelled" predicate for each of them before it can say that
+  nothing is leasable (one primary-key lookup per row), so a very large half-swept job costs the claim some CPU until the sweep ends. The unswept rows were in the same position
+  during the whole of the old single statement; the maintenance loop (every 2 s while there is work) is what keeps the window short.
+- Each chunk leaves dead index entries behind until autovacuum runs; a later chunk's scan skips them (microvacuum marks them as it goes). This is the same cost the one big
+  `UPDATE` had, spread over time.
+
+## Proved where, and what is NOT proved
+
+- **In every CI run, with no database** (and here): `TestCancel_ABoundedSweepAnswersRemaining_*` and `TestCancel_RemainingIsOnEveryAnswer_*` (the handler, `remaining`, the claim
+  refusing the unswept rows, repeats converging, the describe schema), the in-memory run of the store suite, `TestRunCancelSweepMaintenance_*` (the loop: at start, busy and idle
+  cadence, a failed pass, a prompt stop), `TestCancelSweepBudget_*` (the dial), `TestCancelSweepDial_HasAConsumerAndADoc` and `TestStartCancelSweepMaintenance_*` (the wiring).
+- **On the CI runner only (real Postgres; they could not be run where this was written):**
+  - `TestPGCancel_AHundredThousandRowJob_IsCancelledInTime_AndEverythingReadsBackFast`: a 100,000-row job (built with three set-based statements) is cancelled **through the HTTP
+    handler with a 15 s request timeout**; the call must answer in under 12 s, the rows it did not reach are named, repeats converge inside 60 s, the status route says complete with
+    `cancelled = 100000`, the database holds no plaintext and no lease, and the results listing, walked in pages of 1,000 from the first page, serves every row exactly once with
+    every page under 3 s. **Every duration is logged** (`CANCEL call n`, `STATUS read`, `RESULTS walk`), and those figures are the first measurement of the real thing.
+  - `TestPGCancel_ASlowStack_NeverLosesProgress_AndConvergesByRepetition`: the same job in a database where a trigger (installed only by the test) makes the sweep cost real
+    time, so the property does not depend on the runner's speed: the call answers inside the caller's timeout having made progress, a call **cut off mid-sweep keeps its
+    committed chunks**, and repeats converge.
+  - `TestPGCancel_Control_TheSingleStatementSweepLosesEverythingWhenTheRequestTimesOut`: the **paired control**. The old algorithm, replayed in the test under the same slowness
+    and a request deadline, keeps nothing: no cancelled row and not even `cancelled_at`. That is the incident reproduced, and it shows the slow-stack test can fail.
+  - the last subtest of `TestPGCancel_StoreSuite` (the same suite the in-memory store meets), `store.TestRuntimeAsVerifyApp/cancel_sweep_bounded` (the new statements as the runtime
+    login) and `TestBuildAPI_StartsCancelSweepMaintenance` (the loop is really started, and sweeps only cancelled jobs).
+- **Not proved by any of them:** a number for the production stack (the figures logged are the runner's, and the slow-stack test fixes its per-row cost by construction), the cancel
+  through the verifier node (unchanged from ADR-0023), and behaviour under autovacuum pressure on a table much larger than the test's.
+
+## Reopens it?
+
+No. One additive key on one route's answer, one additive dial, no vocabulary, no migration.
